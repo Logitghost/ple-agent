@@ -36,6 +36,7 @@ import time
 from typing import Any
 
 import checks
+import mcp_tools
 import openai
 import requirements as reqmod
 import taskbridge
@@ -247,7 +248,7 @@ def marked(messages):
   return out
 
 
-async def run_tool(session, fn):
+async def run_tool(session, fn, mcp_reg=None, mcp_log_path=None):
   """Executes a single tool call in the task container and returns its output.
 
   Rewrites `fn["arguments"]` as canonical JSON (or `"{}"` if invalid) so the
@@ -274,6 +275,18 @@ async def run_tool(session, fn):
         " again"
     )
   try:
+    if mcp_reg is not None:
+      mcp_out = await mcp_reg.maybe_call(name, args)
+      if mcp_out is not None:
+        clipped = clip(mcp_out)
+        if mcp_log_path and name != "mcp_find":
+          entry = json.dumps({
+              "tool": name,
+              "arguments": args,
+              "result": clipped[:2000],
+          })
+          await session.write_file(mcp_log_path, entry + "\n", append=True)
+        return clipped
     if name == "bash":
       result = await session.exec(args["command"])
       return clip(f"exit code {result['exit_code']}\n{result['output']}")
@@ -388,6 +401,8 @@ async def agent(
     final=False,
     usage_totals=None,
     hard_stop_at=None,
+    mcp_reg=None,
+    mcp_log_path=None,
 ):
   """Runs the tool-calling loop on `messages` until the model answers.
 
@@ -400,7 +415,9 @@ async def agent(
   while True:
     left = session.time_left()  # None when the task has no time limit
     if hard_stop_at is not None:
-      hs_left = max(0.0, hard_stop_at - time.monotonic())
+      hs_left = hard_stop_at - time.monotonic()
+      if hs_left <= 0:
+        return head
       left = hs_left if left is None else min(left, hs_left)
     wrap_up = left is not None and left < until
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
@@ -485,7 +502,9 @@ async def agent(
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"])
+      content = await run_tool(
+          session, call["function"], mcp_reg=mcp_reg, mcp_log_path=mcp_log_path
+      )
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -514,7 +533,12 @@ def _write_serve_log(log_dir: str, filename: str, data: Any) -> None:
 
 
 async def extract_requirements(
-    session, task: str, plan: str, until: float, usage_totals: dict[str, int]
+    session,
+    task: str,
+    plan: str,
+    until: float,
+    usage_totals: dict[str, int],
+    hard_stop_at: float | None = None,
 ) -> dict[str, Any]:
   """Extracts and normalizes `requirements.json` from `task` and `plan`.
 
@@ -522,7 +546,14 @@ async def extract_requirements(
   """
   prompt = f"## Task\n{task}\n\n## Plan\n{plan}"
   msgs = conversation(EXTRACTOR, session, prompt)
-  raw_reply = await agent(session, msgs, None, until, usage_totals=usage_totals)
+  raw_reply = await agent(
+      session,
+      msgs,
+      None,
+      until,
+      usage_totals=usage_totals,
+      hard_stop_at=hard_stop_at,
+  )
   for attempt in range(2):
     try:
       parsed = reqmod.extract_json_object(raw_reply)
@@ -538,7 +569,12 @@ async def extract_requirements(
             ),
         })
         raw_reply = await agent(
-            session, msgs, None, until, usage_totals=usage_totals
+            session,
+            msgs,
+            None,
+            until,
+            usage_totals=usage_totals,
+            hard_stop_at=hard_stop_at,
         )
   return reqmod.default_requirements(
       "Extractor returned invalid JSON twice; using default register."
@@ -672,6 +708,7 @@ async def solve(session):
   checks_dir = f"{agent_dir}/checks"
   report_path = f"{agent_dir}/checks_report.json"
   best_dir = f"{agent_dir}/best_so_far"
+  mcp_log_path = f"{agent_dir}/mcp_calls.log"
   log_dir = posixpath.join(SERVE_LOG_ROOT, sid)
   usage_totals = {"input": 0, "output": 0, "cache": 0}
   decisions: list[dict[str, Any]] = []
@@ -725,7 +762,7 @@ async def solve(session):
     log_decision("planner", {"plan_chars": len(plan)})
 
     req = await extract_requirements(
-        session, task, plan, until(CHECK_SHARE), usage_totals
+        session, task, plan, until(CHECK_SHARE), usage_totals, hard_stop_at=hard_stop_at
     )
     await session.write_file(req_path, json.dumps(req, indent=2))
     has_req = True
@@ -745,23 +782,28 @@ async def solve(session):
     log_decision("early_drafts", draft_res)
 
     if not watchdog_hit():
+      mcp_reg = mcp_tools.MCPRegistry(session, TOOLS)
+      mcp_suffix = await mcp_reg.connect()
       req_json = json.dumps(req, indent=2)
       worker_prompt = (
-          f"{task}\n\n## Plan\n{plan}\n\n## Requirements Register"
+          f"{task}{mcp_suffix}\n\n## Plan\n{plan}\n\n## Requirements Register"
           f" (requirements.json)\n```json\n{req_json}\n```"
       )
       work = conversation(WORKER, session, worker_prompt, checks_dir=checks_dir)
       summary = await agent(
           session,
           work,
-          TOOLS,
+          mcp_reg.tools,
           until(CHECK_SHARE),
           final=True,
           usage_totals=usage_totals,
           hard_stop_at=hard_stop_at,
+          mcp_reg=mcp_reg,
+          mcp_log_path=mcp_log_path,
       )
       log_decision("worker", {"summary_chars": len(summary or "")})
     else:
+      mcp_reg = None
       req_json = json.dumps(req, indent=2)
       work = []
       log_decision("watchdog_skip_worker", {"elapsed_sec": round(elapsed(), 2)})
@@ -796,10 +838,12 @@ async def solve(session):
           await agent(
               session,
               work,
-              TOOLS,
+              mcp_reg.tools if mcp_reg else TOOLS,
               until(CHECK_SHARE / 2),
               final=True,
               usage_totals=usage_totals,
+              hard_stop_at=hard_stop_at,
+              mcp_reg=mcp_reg,
           )
           or summary
       )
@@ -821,7 +865,8 @@ async def solve(session):
       review = (
           f"## Task\n{task}\n\n## Plan\n{plan}\n\n## Requirements Register"
           f"\n```json\n{req_json}\n```\n\n## Python Checks Report"
-          f"\n```json\n{json.dumps(report, indent=2)}\n```\n\n## The"
+          f"\n```json\n{json.dumps(report, indent=2)}\n```\n\n## Worker MCP"
+          f" Call Log (read-only)\n{mcp_log_path} (if present)\n\n## The"
           f" engineer's summary\n{summary}"
       )
       verdict = await agent(
@@ -862,10 +907,12 @@ async def solve(session):
           await agent(
               session,
               work,
-              TOOLS,
+              mcp_reg.tools if mcp_reg else TOOLS,
               WRAP_UP_SEC,
               final=True,
               usage_totals=usage_totals,
+              hard_stop_at=hard_stop_at,
+              mcp_reg=mcp_reg,
           )
           or summary
       )

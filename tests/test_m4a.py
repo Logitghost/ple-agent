@@ -10,6 +10,7 @@ import posixpath
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -80,12 +81,13 @@ class M4aTests(unittest.TestCase):
       ])
 
       async def fake_create(**kwargs):
+        await asyncio.sleep(0.03)
         return next(replies)
 
       orig_create = serve.client.chat.completions.create
       orig_hard_stop = serve.HARD_STOP_SEC
       serve.client.chat.completions.create = fake_create
-      serve.HARD_STOP_SEC = 0.0  # force watchdog immediately after drafts
+      serve.HARD_STOP_SEC = 0.1  # hits watchdog right after planner+extractor
       try:
         sess = LocalFakeSession(workdir, "Write out.txt", sid=sid)
         summary = asyncio.run(serve.solve(sess))
@@ -120,9 +122,9 @@ class M4aTests(unittest.TestCase):
       serve.HARD_STOP_SEC = 0.2
       try:
         sess = LocalFakeSession(workdir, "Write out.txt", sid=sid)
-        t0 = asyncio.get_event_loop().time()
+        t0 = time.monotonic()
         summary = asyncio.run(serve.solve(sess))
-        dt = asyncio.get_event_loop().time() - t0
+        dt = time.monotonic() - t0
       finally:
         serve.client.chat.completions.create = orig_create
         serve.HARD_STOP_SEC = orig_hard_stop
