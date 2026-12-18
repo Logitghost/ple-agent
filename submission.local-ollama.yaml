@@ -1,0 +1,22 @@
+# Local Ollama plumbing-test config (LOCAL RUNS ONLY — NOT FOR SUBMISSION).
+# Before final artifacts or submission, switch submission.yaml back to google-cloud/<id>.
+#
+# Usage:
+#   1. Start Ollama on host with 0.0.0.0 or host.docker.internal reachable:
+#      OLLAMA_HOST=0.0.0.0:11434 OLLAMA_CONTEXT_LENGTH=16384 OLLAMA_KEEP_ALIVE=-1 ollama serve
+#      ollama pull qwen2.5-coder:7b
+#   2. Copy this file over submission.yaml:
+#      cp submission.local-ollama.yaml submission.yaml
+#   3. Run with --model-base-url (and MODEL_API_KEY=ollama in local.env):
+#      uv run python -m kit check /mnt/c/Users/ridim/Downloads/PLE/ple-agent --env-file local.env --model-base-url http://host.docker.internal:11434/v1
+#      uv run python eval/run.py /mnt/c/Users/ridim/Downloads/PLE/ple-agent --tasks wind-diaphragm-shear --trials 1 --no-export --env-file local.env --model-base-url http://host.docker.internal:11434/v1
+
+name: plan-verify
+model_api: openai-compatible/llama-16k
+model_base_url: https://llm.example.org/v1
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  MAX_OUTPUT_TOKENS: "8192"

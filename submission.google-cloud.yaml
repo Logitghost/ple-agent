@@ -1,0 +1,10 @@
+# Competition submission config (google-cloud/<id> required for final artifacts & submission).
+# Copy over submission.yaml before generating final artifacts/ and running `kit check`:
+#   cp submission.google-cloud.yaml submission.yaml
+
+name: plan-verify
+model_api: google-cloud/claude-opus-5-5
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py

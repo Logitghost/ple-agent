@@ -12,37 +12,46 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Plan-work-verify harness running three specialized agent roles per task.
+"""Plan-work-verify harness with requirements register, early drafts, and Python checks.
 
 1. The planner inspects the task's files and writes a plan describing each
    deliverable, its path and format, and how to verify it.
-2. The worker executes the task using the plan; its answer becomes the final
-   message.
-3. The verifier starts with a fresh conversation containing only the task, the
-   plan, and the worker's summary. It inspects the deliverables and replies
-   `PASS` or lists specific gaps, which are sent back to the worker for up to
-   `MAX_FIX_ROUNDS` rounds while sufficient time remains.
-
-The planner and verifier receive only `bash` and `read_file` and are instructed
-not to modify any files.
+2. An extractor builds a normalized `requirements.json` register (with 1 JSON
+   retry + safe fallback), and the harness creates rough-but-valid early draft
+   files at every deliverable path.
+3. The worker executes the task using the plan and `requirements.json`, and
+   writes one small Python check script per hard constraint.
+4. Pure-Python checks verify deliverable structure, spreadsheet errors/cached
+   values, and per-constraint scripts into `checks_report.json`. Python repair
+   rounds and fresh-context verifier fix rounds share a budget of
+   `MAX_REPAIR_ROUNDS = 3`, keeping a `best_so_far` deliverable snapshot.
 """
 
 import asyncio
 import json
 import os
+import posixpath
 import re
+import time
+from typing import Any
 
+import checks
 import openai
+import requirements as reqmod
 import taskbridge
 
 MODEL = os.environ["MODEL_NAME"]
+MODEL_API = os.environ.get("MODEL_API", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
-# overrides it.
+# overrides it. Omit for openai-compatible/ unless explicitly set.
 MAX_EFFORT_MODELS = ("claude", "glm", "gpt-6", "deepseek-v4")
-EFFORT = os.environ.get("REASONING_EFFORT") or (
-    "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
-)
+if "REASONING_EFFORT" in os.environ:
+  EFFORT = os.environ["REASONING_EFFORT"]
+elif MODEL_API.startswith("openai-compatible/"):
+  EFFORT = ""
+else:
+  EFFORT = "max" if any(m in MODEL.lower() for m in MAX_EFFORT_MODELS) else "high"
 # a fix round wraps up this long before the time limit, and a wrap-up call may
 # take as long
 WRAP_UP_SEC = 240
@@ -79,7 +88,11 @@ CHECK_SHARE = 0.25
 # a check or a fix round starts only with this long to work before its own
 # wrap-up
 MIN_STEP_SEC = 120
-MAX_FIX_ROUNDS = 2
+# Shared repair budget across Python check repairs and verifier fix rounds.
+MAX_REPAIR_ROUNDS = 3
+# Hard-stop watchdog at 5h30 (19,800s) elapsed so finalization completes before 6h.
+HARD_STOP_SEC = 19_800
+SERVE_LOG_ROOT = os.environ.get("PLE_LOG_ROOT", "/tmp/ple_logs")
 
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
 # The SDK handles quick retries; recover() handles longer backoffs. Because
@@ -90,20 +103,56 @@ client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
 access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. \
-Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method \
-to use, and how to check it."""
+For very large files, inspect structure or read in chunks instead of loading whole files. If a referenced file is \
+missing, note it and continue with what exists. Flag any unit differences, ambiguous/contradictory constraints, or \
+multi-discipline shared values (dimensions, datum, coordinate frame). Then reply with the plan: each deliverable \
+with its exact path, spelling, case, and format, what it must contain, the data and method to use, and how to check it."""
+
+EXTRACTOR = """Extract a strict JSON requirements register from the engineering task and plan. Output ONLY valid JSON \
+(no markdown prose) with this schema:
+{{
+  "deliverables": [{{"path": "exact path from task/plan", "format": "ext or dir", "required": true}}],
+  "hard_constraints": [{{
+    "id": "HC-1",
+    "description": "what must hold",
+    "value": 0.0,
+    "unit": "original unit string",
+    "limit_type": "min|max|eq|range",
+    "source": "task|file_name",
+    "discipline": "optional discipline group"
+  }}],
+  "objective": {{"description": "what to optimize", "direction": "min|max"}},
+  "discipline_groups": ["optional discipline names"],
+  "assumptions": ["..."],
+  "unknowns": ["ambiguous, contradictory, or missing items"]
+}}
+Rules:
+- Preserve exact deliverable spelling and letter case from the task text.
+- Keep original unit strings verbatim; never mix units (e.g. mm vs m, W vs kW) silently.
+- If a constraint is ambiguous or contradictory, record it in unknowns and use the stricter reading; prefer the task text if two sources disagree on the same quantity.
+- For range limit_type, set value to [min, max]."""
 
 WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
-act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
-show it is wrong. Compute with code, not by hand. Write each deliverable exactly where and in the format the task \
-asks, then open it again to check it. When you are done, reply without calling a tool: a short summary of each \
-deliverable, where it is, and the key results."""
+act inside it, and bash starts in {workdir}. A plan and a structured requirements register (requirements.json) \
+follow the task; use them, and correct the plan where files show it is wrong. Compute with code, not by hand, and \
+keep units and shared quantities (dimensions, datum, coordinate frame) consistent across multi-discipline files. \
+Early draft files already exist at every deliverable path as placeholders and MUST be overwritten with real content (never delete \
+a valid deliverable). For large files, read in chunks.
+Also, for EACH hard constraint id in requirements.json, write a small Python check script at \
+{checks_dir}/<safe_id>.py (where <safe_id> replaces non-[A-Za-z0-9_-] with _). Each check script must recompute \
+the actual value from the deliverable file(s) itself (never hardcode answers), compare against the limit with units, \
+and print one JSON line to stdout: \
+{{"id": "<id>", "status": "PASS"|"FAIL"|"UNCHECKED", "expected": "...", "actual": "...", "unit": "...", "file": "...", "detail": "..."}}. \
+If a required Python library is missing, catch ImportError and output status "UNCHECKED".
+Open every deliverable again to check it. When done, reply without calling a tool: a short summary of each \
+deliverable, where it is, key results, and assumptions."""
 
-VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
-engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check \
-it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed. Do not \
-create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply \
-with a numbered list of the gaps, each specific enough to fix."""
+VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, \
+requirements.json, checks_report.json, and the engineer's summary. Open every deliverable with your tools (bash \
+starts in {workdir}) and check it against the task and requirements.json: the exact path, format, every required \
+part, and key numbers recomputed with Python code from the source files (do not trust the summary). Verify any \
+UNCHECKED items in checks_report.json. Do not create or change any deliverable file. If everything holds, reply with \
+the single word PASS and nothing else. Otherwise reply with a numbered list of specific gaps to fix."""
 
 
 def tool(name, description, **params):
@@ -310,45 +359,49 @@ async def shorten(session, messages):
   return True
 
 
-def conversation(system, session, prompt):
+def conversation(system, session, prompt, **fmt_kwargs):
   """Creates the initial `[system, user]` message list for a role.
 
   Args:
-    system: System prompt template containing `{workdir}`.
+    system: System prompt template containing `{workdir}` (and optional fields).
     session: Active `taskbridge.Session` providing `workdir`.
     prompt: Initial user message content.
+    **fmt_kwargs: Additional format fields for `system`.
 
   Returns:
     A two-element list of OpenAI chat message dictionaries.
   """
   return [
-      {"role": "system", "content": system.format(workdir=session.workdir)},
+      {
+          "role": "system",
+          "content": system.format(workdir=session.workdir, **fmt_kwargs),
+      },
       {"role": "user", "content": prompt},
   ]
 
 
-async def agent(session, messages, tools, until, final=False):
+async def agent(
+    session,
+    messages,
+    tools,
+    until,
+    final=False,
+    usage_totals=None,
+    hard_stop_at=None,
+):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   Prompts the model to wrap up immediately once fewer than `until` seconds
-  remain on the task clock. When `final` is `True`, updates
-  `session.final_message` with each non-empty response.
-
-  Args:
-    session: Active `taskbridge.Session` for the task.
-    messages: Mutable conversation history list.
-    tools: List of OpenAI tool definitions available to this role.
-    until: Remaining task time threshold (in seconds) at which this step wraps
-      up.
-    final: Whether to record responses in `session.final_message`.
-
-  Returns:
-    The final text response produced by this agent step.
+  remain on the task clock or `hard_stop_at` is reached. When `final` is
+  `True`, updates `session.final_message` with each non-empty response.
   """
   # head: the start of an answer cut off at the output limit
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
   while True:
     left = session.time_left()  # None when the task has no time limit
+    if hard_stop_at is not None:
+      hs_left = max(0.0, hard_stop_at - time.monotonic())
+      left = hs_left if left is None else min(left, hs_left)
     wrap_up = left is not None and left < until
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
@@ -361,16 +414,19 @@ async def agent(session, messages, tools, until, final=False):
       timeout = min(WRAP_UP_SEC, left)
     else:
       timeout = left - until
+    kwargs: dict[str, Any] = {
+        "model": MODEL,
+        "messages": marked(messages),
+        "max_completion_tokens": MAX_OUTPUT_TOKENS,
+    }
+    if EFFORT:
+      kwargs["reasoning_effort"] = EFFORT
+    if tools:
+      kwargs["tools"] = tools
+      kwargs["tool_choice"] = "none" if wrap_up else "auto"
     try:
       reply = await asyncio.wait_for(
-          client.chat.completions.create(
-              model=MODEL,
-              messages=marked(messages),
-              tools=tools,
-              tool_choice="none" if wrap_up else "auto",
-              reasoning_effort=EFFORT,
-              max_completion_tokens=MAX_OUTPUT_TOKENS,
-          ),
+          client.chat.completions.create(**kwargs),
           timeout,
       )
     except asyncio.TimeoutError:
@@ -384,11 +440,16 @@ async def agent(session, messages, tools, until, final=False):
     waits = iter(RETRY_WAITS)
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
+      cached = getattr(details, "cached_tokens", 0) or 0
+      if usage_totals is not None:
+        usage_totals["input"] += reply.usage.prompt_tokens or 0
+        usage_totals["output"] += reply.usage.completion_tokens or 0
+        usage_totals["cache"] += cached
       await session.usage(
           MODEL,
           reply.usage.prompt_tokens,
           reply.usage.completion_tokens,
-          getattr(details, "cached_tokens", 0) or 0,
+          cached,
       )
     message, cut = (
         reply.choices[0].message,
@@ -435,8 +496,166 @@ async def agent(session, messages, tools, until, final=False):
       )
 
 
+def _session_id(session) -> str:
+  """Returns a filesystem-safe session identifier string."""
+  raw = str(getattr(session, "task", {}).get("session") or "default")
+  return re.sub(r"[^A-Za-z0-9_-]", "_", raw) or "default"
+
+
+def _write_serve_log(log_dir: str, filename: str, data: Any) -> None:
+  """Writes JSON telemetry/artifacts to writable `/tmp` in the serve container."""
+  try:
+    os.makedirs(log_dir, exist_ok=True)
+    path = posixpath.join(log_dir, filename)
+    with open(path, "w", encoding="utf-8") as f:
+      json.dump(data, f, indent=2)
+  except OSError:
+    pass
+
+
+async def extract_requirements(
+    session, task: str, plan: str, until: float, usage_totals: dict[str, int]
+) -> dict[str, Any]:
+  """Extracts and normalizes `requirements.json` from `task` and `plan`.
+
+  Re-asks once with the JSON error if invalid; falls back to default on failure.
+  """
+  prompt = f"## Task\n{task}\n\n## Plan\n{plan}"
+  msgs = conversation(EXTRACTOR, session, prompt)
+  raw_reply = await agent(session, msgs, None, until, usage_totals=usage_totals)
+  for attempt in range(2):
+    try:
+      parsed = reqmod.extract_json_object(raw_reply)
+      return reqmod.normalize_requirements(parsed, session.workdir)
+    except ValueError as exc:
+      await session.log(f"requirements JSON parse error (attempt {attempt + 1}): {exc}")
+      if attempt == 0:
+        msgs.append({
+            "role": "user",
+            "content": (
+                f"Invalid JSON ({exc}). Reply ONLY with a valid JSON object"
+                " matching the schema."
+            ),
+        })
+        raw_reply = await agent(
+            session, msgs, None, until, usage_totals=usage_totals
+        )
+  return reqmod.default_requirements(
+      "Extractor returned invalid JSON twice; using default register."
+  )
+
+
+async def create_early_drafts(
+    session, req_path: str, agent_dir: str
+) -> dict[str, Any]:
+  """Writes rough-but-valid draft deliverable files inside the task container."""
+  script_path = f"{agent_dir}/drafts.py"
+  await session.write_file(
+      script_path, checks.build_draft_script(req_path, session.workdir)
+  )
+  res = await session.exec(f"python3 {script_path}", timeout_sec=60)
+  try:
+    out = json.loads((res.get("output") or "{}").strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    out = {"raw_output": res.get("output", ""), "exit_code": res.get("exit_code")}
+  await session.log(f"early drafts: {json.dumps(out)[:1000]}")
+  return out
+
+
+async def run_python_checks(
+    session,
+    req_path: str,
+    agent_dir: str,
+    checks_dir: str,
+    report_path: str,
+    log_dir: str,
+) -> dict[str, Any]:
+  """Runs deterministic deliverable, spreadsheet, and constraint checks."""
+  script_path = f"{agent_dir}/run_checks.py"
+  await session.write_file(
+      script_path,
+      checks.build_check_script(req_path, session.workdir, checks_dir, report_path),
+  )
+  await session.exec(f"mkdir -p {checks_dir}", timeout_sec=30)
+  exec_res = await session.exec(f"python3 {script_path}", timeout_sec=180)
+  try:
+    raw = await session.read_file(report_path)
+    report = json.loads(raw.decode("utf-8", "replace"))
+  except (taskbridge.TaskError, ValueError) as exc:
+    report = {
+        "summary": {"pass": 0, "fail": 1, "unchecked": 0, "total": 1},
+        "structural_checks": [],
+        "spreadsheet_checks": [],
+        "constraint_checks": [],
+        "failures": [{
+            "id": "check_runner",
+            "status": "FAIL",
+            "file": report_path,
+            "expected": "valid checks_report.json",
+            "actual": str(exc),
+            "unit": "",
+            "detail": (exec_res.get("output") or "")[:500],
+        }],
+    }
+  _write_serve_log(log_dir, "checks_report.json", report)
+  await session.log(f"python checks: {json.dumps(report.get('summary'))}")
+  return report
+
+
+def _report_rank(report: dict[str, Any]) -> tuple[int, int, int]:
+  """Lower tuple is better: fewer FAILs, then fewer UNCHECKEDs, then more PASSes."""
+  summary = report.get("summary") or {}
+  return (
+      int(summary.get("fail", 0)),
+      int(summary.get("unchecked", 0)),
+      -int(summary.get("pass", 0)),
+  )
+
+
+async def snapshot_best(
+    session, req_path: str, agent_dir: str, best_dir: str, mode: str
+) -> dict[str, Any]:
+  """Saves or restores `best_so_far` deliverables in the task container."""
+  script_path = f"{agent_dir}/snapshot_{mode}.py"
+  await session.write_file(
+      script_path,
+      checks.build_snapshot_script(req_path, session.workdir, best_dir, mode=mode),
+  )
+  res = await session.exec(f"python3 {script_path}", timeout_sec=120)
+  try:
+    return json.loads((res.get("output") or "{}").strip().splitlines()[-1])
+  except (ValueError, IndexError):
+    return {"mode": mode, "raw_output": res.get("output", "")[:300]}
+
+
+def _format_failures(report: dict[str, Any]) -> str:
+  """Formats `checks_report.json` failures concisely for the Worker."""
+  lines = []
+  for item in report.get("failures") or []:
+    lines.append(
+        f"- {item.get('id')} [{item.get('file')}]: expected"
+        f" {item.get('expected')!r}, got {item.get('actual')!r}"
+        + (f" ({item.get('detail')})" if item.get("detail") else "")
+    )
+  return "\n".join(lines) or "(no failure details)"
+
+
+async def cleanup_background_processes(session) -> None:
+  """Best-effort cleanup of detached background processes in the task container."""
+  try:
+    await session.exec(
+        "pkill -TERM -u $(id -u) -f 'python|node|sleep|bash' 2>/dev/null || true",
+        timeout_sec=10,
+    )
+  except Exception:
+    pass
+
+
 async def solve(session):
-  """Executes the planner, worker, and verifier loop for `session`.
+  """Executes the planner, requirements, draft, worker, check, and verify loop.
+
+  Wrapped in a crash-safe try/except/finally with a 5h30 hard-stop watchdog
+  and `best_so_far` deliverable protection.
 
   Args:
     session: Active `taskbridge.Session` for the task.
@@ -444,74 +663,262 @@ async def solve(session):
   Returns:
     The final summary message from the worker.
   """
+  t_start = time.monotonic()
+  hard_stop_at = t_start + HARD_STOP_SEC
   total = session.time_left()
+  sid = _session_id(session)
+  agent_dir = f"/tmp/.ple_agent/{sid}"
+  req_path = f"{agent_dir}/requirements.json"
+  checks_dir = f"{agent_dir}/checks"
+  report_path = f"{agent_dir}/checks_report.json"
+  best_dir = f"{agent_dir}/best_so_far"
+  log_dir = posixpath.join(SERVE_LOG_ROOT, sid)
+  usage_totals = {"input": 0, "output": 0, "cache": 0}
+  decisions: list[dict[str, Any]] = []
+  summary = ""
+  report: dict[str, Any] = {}
+  best_report: dict[str, Any] = {}
+  best_rank: tuple[int, int, int] | None = None
+  has_req = False
+  has_snapshot = False
+
+  def log_decision(stage: str, detail: Any) -> None:
+    decisions.append({
+        "stage": stage,
+        "elapsed_sec": round(time.monotonic() - t_start, 2),
+        "tokens": dict(usage_totals),
+        "detail": detail,
+    })
+    _write_serve_log(log_dir, "decisions.json", decisions)
+
+  def elapsed() -> float:
+    return time.monotonic() - t_start
+
+  def watchdog_hit() -> bool:
+    if elapsed() >= HARD_STOP_SEC:
+      return True
+    left = session.time_left()
+    return left is not None and left <= WRAP_UP_SEC
 
   def until(share):
-    """Computes the remaining seconds when `share` of total task time is left.
-
-    Args:
-      share: Fraction of total task time remaining (`0.0` to `1.0`).
-
-    Returns:
-      Remaining seconds threshold, or `0` if the task has no time limit.
-    """
+    """Computes the remaining seconds when `share` of total task time is left."""
     return 0 if total is None else total * share
 
   def time_for(wrap_up):
-    """Checks whether at least `MIN_STEP_SEC` remains before `wrap_up`.
-
-    Args:
-      wrap_up: Remaining seconds threshold at which the next step wraps up.
-
-    Returns:
-      `True` if there is no deadline or at least `MIN_STEP_SEC` before
-      `wrap_up`.
-    """
+    """Checks whether at least `MIN_STEP_SEC` remains before `wrap_up` and watchdog."""
+    if watchdog_hit():
+      return False
     left = session.time_left()
     return left is None or left - wrap_up >= MIN_STEP_SEC
 
-  task = session.instruction
-  plan = await agent(
-      session,
-      conversation(PLANNER, session, task),
-      READ_ONLY,
-      until(1 - PLAN_SHARE),
-  )
-  await session.log(f"plan: {plan[:1000]}")
-  work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
-  summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
-  for _ in range(MAX_FIX_ROUNDS):
-    if not time_for(until(CHECK_SHARE / 2)):
-      break
-    review = (
-        f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
-        f" summary\n{summary}"
-    )
-    verdict = await agent(
+  try:
+    task = session.instruction
+    plan = await agent(
         session,
-        conversation(VERIFIER, session, review),
+        conversation(PLANNER, session, task),
         READ_ONLY,
-        until(CHECK_SHARE / 2),
+        until(1 - PLAN_SHARE),
+        usage_totals=usage_totals,
+        hard_stop_at=hard_stop_at,
     )
-    await session.log(f"verifier: {verdict[:1000]}")
-    # PASS alone in any letter case (Markdown emphasis and a full stop aside),
-    # or an empty reply, names no gaps
-    if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
-        WRAP_UP_SEC
-    ):
-      break
-    work.append({
-        "role": "user",
-        "content": (
-            "A reviewer checked your files and found these"
-            f" gaps:\n{verdict}\n\nFix them, then reply with your updated"
-            " summary."
-        ),
+    await session.log(f"plan: {plan[:1000]}")
+    log_decision("planner", {"plan_chars": len(plan)})
+
+    req = await extract_requirements(
+        session, task, plan, until(CHECK_SHARE), usage_totals
+    )
+    await session.write_file(req_path, json.dumps(req, indent=2))
+    has_req = True
+    _write_serve_log(log_dir, "requirements.json", req)
+    await session.log(
+        f"requirements: {len(req['deliverables'])} deliverables,"
+        f" {len(req['hard_constraints'])} hard constraints,"
+        f" {len(req['unknowns'])} unknowns"
+    )
+    log_decision("requirements", {
+        "deliverables": len(req["deliverables"]),
+        "hard_constraints": len(req["hard_constraints"]),
+        "unknowns": len(req["unknowns"]),
     })
-    summary = (
-        await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
+
+    draft_res = await create_early_drafts(session, req_path, agent_dir)
+    log_decision("early_drafts", draft_res)
+
+    if not watchdog_hit():
+      req_json = json.dumps(req, indent=2)
+      worker_prompt = (
+          f"{task}\n\n## Plan\n{plan}\n\n## Requirements Register"
+          f" (requirements.json)\n```json\n{req_json}\n```"
+      )
+      work = conversation(WORKER, session, worker_prompt, checks_dir=checks_dir)
+      summary = await agent(
+          session,
+          work,
+          TOOLS,
+          until(CHECK_SHARE),
+          final=True,
+          usage_totals=usage_totals,
+          hard_stop_at=hard_stop_at,
+      )
+      log_decision("worker", {"summary_chars": len(summary or "")})
+    else:
+      req_json = json.dumps(req, indent=2)
+      work = []
+      log_decision("watchdog_skip_worker", {"elapsed_sec": round(elapsed(), 2)})
+
+    report = await run_python_checks(
+        session, req_path, agent_dir, checks_dir, report_path, log_dir
     )
-  return summary or session.final_message
+    best_rank = _report_rank(report)
+    best_report = report
+    snap = await snapshot_best(session, req_path, agent_dir, best_dir, "save")
+    has_snapshot = True
+    log_decision("python_checks_initial", {"summary": report.get("summary"), "snapshot": snap})
+
+    repairs_used = 0
+    while (
+        (report.get("summary") or {}).get("fail", 0) > 0
+        and repairs_used < MAX_REPAIR_ROUNDS
+        and time_for(until(CHECK_SHARE / 2))
+    ):
+      repairs_used += 1
+      failures_text = _format_failures(report)
+      work.append({
+          "role": "user",
+          "content": (
+              f"Automated Python checks failed (repair round {repairs_used} of"
+              f" {MAX_REPAIR_ROUNDS}):\n{failures_text}\n\nFix these exact"
+              " failures in the deliverables or check scripts, then reply with"
+              " your updated summary."
+          ),
+      })
+      summary = (
+          await agent(
+              session,
+              work,
+              TOOLS,
+              until(CHECK_SHARE / 2),
+              final=True,
+              usage_totals=usage_totals,
+          )
+          or summary
+      )
+      report = await run_python_checks(
+          session, req_path, agent_dir, checks_dir, report_path, log_dir
+      )
+      rank = _report_rank(report)
+      if rank < best_rank:
+        best_rank = rank
+        best_report = report
+        await snapshot_best(session, req_path, agent_dir, best_dir, "save")
+        log_decision(f"python_repair_{repairs_used}", {"improved": True, "summary": report.get("summary")})
+      else:
+        restore_res = await snapshot_best(session, req_path, agent_dir, best_dir, "restore")
+        report = best_report
+        log_decision(f"python_repair_{repairs_used}", {"improved": False, "restored": restore_res, "summary": report.get("summary")})
+
+    while repairs_used < MAX_REPAIR_ROUNDS and time_for(until(CHECK_SHARE / 2)):
+      review = (
+          f"## Task\n{task}\n\n## Plan\n{plan}\n\n## Requirements Register"
+          f"\n```json\n{req_json}\n```\n\n## Python Checks Report"
+          f"\n```json\n{json.dumps(report, indent=2)}\n```\n\n## The"
+          f" engineer's summary\n{summary}"
+      )
+      verdict = await agent(
+          session,
+          conversation(VERIFIER, session, review),
+          READ_ONLY,
+          until(CHECK_SHARE / 2),
+          usage_totals=usage_totals,
+      )
+      await session.log(f"verifier: {verdict[:1000]}")
+      if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
+          WRAP_UP_SEC
+      ):
+        log_decision("verifier", {"verdict": "PASS"})
+        break
+      repairs_used += 1
+      log_decision(f"verifier_fix_{repairs_used}", {"verdict_preview": verdict[:300]})
+      unchecked_only = (
+          (report.get("summary") or {}).get("fail", 0) == 0
+          and (report.get("summary") or {}).get("unchecked", 0) > 0
+          and ("unchecked" in verdict.lower() or "check script" in verdict.lower())
+      )
+      extra_rule = (
+          " Write/fix only the missing check script(s) and do NOT modify deliverables."
+          if unchecked_only
+          else ""
+      )
+      work.append({
+          "role": "user",
+          "content": (
+              f"A reviewer checked your files (repair round {repairs_used} of"
+              f" {MAX_REPAIR_ROUNDS}) and found these"
+              f" gaps:\n{verdict}\n\nFix them,{extra_rule} then reply with your"
+              " updated summary."
+          ),
+      })
+      summary = (
+          await agent(
+              session,
+              work,
+              TOOLS,
+              WRAP_UP_SEC,
+              final=True,
+              usage_totals=usage_totals,
+          )
+          or summary
+      )
+      report = await run_python_checks(
+          session, req_path, agent_dir, checks_dir, report_path, log_dir
+      )
+      rank = _report_rank(report)
+      if rank < best_rank:
+        best_rank = rank
+        best_report = report
+        await snapshot_best(session, req_path, agent_dir, best_dir, "save")
+      else:
+        restore_res = await snapshot_best(session, req_path, agent_dir, best_dir, "restore")
+        report = best_report
+        log_decision("restore_best_after_verifier_fix", restore_res)
+  except Exception as exc:
+    err_msg = f"harness caught error: {type(exc).__name__}: {exc}"
+    await session.log(err_msg[:2000])
+    log_decision("crash_recovery", {"error": err_msg[:500]})
+    if has_snapshot:
+      await snapshot_best(session, req_path, agent_dir, best_dir, "restore")
+      report = best_report
+    elif has_req:
+      await create_early_drafts(session, req_path, agent_dir)
+    if not summary and not session.final_message:
+      summary = f"Task stopped early due to {type(exc).__name__}: {exc}"
+  finally:
+    await cleanup_background_processes(session)
+
+  final = summary or session.final_message
+  placeholder_fails = [
+      f.get("file")
+      for f in (report.get("failures") or [])
+      if str(f.get("id") or "").startswith("placeholder:")
+  ]
+  if placeholder_fails:
+    final = (
+        (final or "")
+        + "\n\n[WARNING: The following deliverable(s) still contain draft"
+        f" placeholder markers: {', '.join(placeholder_fails)}]"
+    ).strip()
+  unchecked_items = [
+      f"{c.get('id')} ({c.get('actual') or c.get('detail') or 'UNCHECKED'})"
+      for c in (report.get("constraint_checks") or [])
+      if c.get("status") == "UNCHECKED"
+  ]
+  if unchecked_items:
+    final = (
+        (final or "")
+        + "\n\nUNCHECKED constraints: "
+        + ", ".join(unchecked_items)
+    ).strip()
+  return final
 
 
 if __name__ == "__main__":
