@@ -841,6 +841,51 @@ def harden_report(
   return report
 
 
+FINAL_SUMMARY_PROMPT = (
+    "Write the final delivery message for the client now. Plain text, no tool"
+    " calls, no questions. State: (1) each deliverable with its exact path and"
+    " what it contains; (2) the key results and the assumptions you made; (3)"
+    " honestly, every requirement or check that is still failing, unchecked or"
+    " unverified. Do not repeat the reviewer's instructions or write a to-do"
+    " list. The files on disk may be a previously saved version if your last"
+    " changes made the automated checks worse, so claim nothing about the files"
+    " beyond what you saw in this conversation and the check status below."
+)
+
+
+async def write_final_summary(
+    session, work, report, summary, usage_totals, hard_stop_at
+):
+  """Asks the worker for a delivery message instead of a reply to the reviewer.
+
+  Returns the old `summary` unchanged if there is no conversation, the call
+  fails, or the reply is empty.
+  """
+  if not work:
+    return summary
+  counts = report.get("summary") or {}
+  state = (
+      f"Automated check status: {counts.get('pass', 0)} pass,"
+      f" {counts.get('fail', 0)} fail, {counts.get('unchecked', 0)} unchecked."
+  )
+  if counts.get("fail", 0):
+    state += "\n" + _format_failures(report)
+  work.append({"role": "user", "content": f"{FINAL_SUMMARY_PROMPT}\n\n{state}"})
+  try:
+    text = await agent(
+        session,
+        work,
+        None,
+        0,
+        final=True,
+        usage_totals=usage_totals,
+        hard_stop_at=hard_stop_at,
+    )
+  except Exception:  # pylint: disable=broad-except
+    return summary
+  return (text or "").strip() or summary
+
+
 async def solve(session):
   """Executes the planner, requirements, draft, worker, check, and verify loop.
 
@@ -869,9 +914,10 @@ async def solve(session):
   summary = ""
   report: dict[str, Any] = {}
   best_report: dict[str, Any] = {}
-  best_rank: tuple[int, int, int] | None = None
+  best_rank: tuple[int, int, int, int] | None = None
   has_req = False
   has_snapshot = False
+  work: list[dict[str, Any]] = []
   check_state: dict[str, str] = {}
 
   def log_decision(stage: str, detail: Any) -> None:
@@ -1105,13 +1151,23 @@ async def solve(session):
       )
       rank = _report_rank(report)
       if rank < best_rank:
+        log_decision(f"accepted_after_review_{repairs_used}", {
+            "rank": list(rank), "best_rank": list(best_rank),
+        })
         best_rank = rank
         best_report = report
         await snapshot_best(session, req_path, agent_dir, best_dir, "save")
       else:
         restore_res = await snapshot_best(session, req_path, agent_dir, best_dir, "restore")
         report = best_report
-        log_decision("restore_best_after_verifier_fix", restore_res)
+        log_decision("restore_best_after_verifier_fix", {
+            "restored": restore_res, "rank": list(rank), "best_rank": list(best_rank),
+        })
+    if work and not watchdog_hit() and time_for(WRAP_UP_SEC):
+      summary = await write_final_summary(
+          session, work, report, summary, usage_totals, hard_stop_at
+      )
+      log_decision("final_summary", {"chars": len(summary or "")})
   except Exception as exc:
     err_msg = f"harness caught error: {type(exc).__name__}: {exc}"
     await session.log(err_msg[:2000])
@@ -1130,6 +1186,10 @@ async def solve(session):
       summary = f"Task stopped early due to {type(exc).__name__}{cause}: {exc}"
   finally:
     await cleanup_background_processes(session, agent_dir)
+    try:
+      await session.log("decisions: " + json.dumps(decisions)[:15000])
+    except Exception:  # pylint: disable=broad-except
+      pass
 
   final = summary or session.final_message
   placeholder_fails = [
