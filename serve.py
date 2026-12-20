@@ -655,10 +655,18 @@ async def run_python_checks(
   return report
 
 
-def _report_rank(report: dict[str, Any]) -> tuple[int, int, int]:
+def _report_rank(report: dict[str, Any]) -> tuple[int, int, int, int]:
   """Lower tuple is better: fewer FAILs, then fewer UNCHECKEDs, then more PASSes."""
   summary = report.get("summary") or {}
+  # A deliverable that still holds the draft placeholder is always worse than
+  # one with real content, whatever the other FAIL counts say.
+  placeholders = sum(
+      1
+      for f in (report.get("failures") or [])
+      if str(f.get("id") or "").startswith("placeholder:")
+  )
   return (
+      placeholders,
       int(summary.get("fail", 0)),
       int(summary.get("unchecked", 0)),
       -int(summary.get("pass", 0)),
