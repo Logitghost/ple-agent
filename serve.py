@@ -93,6 +93,7 @@ MIN_STEP_SEC = 120
 MIN_PLAN_CHARS = 20
 # Shared repair budget across Python check repairs and verifier fix rounds.
 MAX_REPAIR_ROUNDS = 3
+MAX_CHECK_SCRIPT_ROUNDS = 2  # rounds that only write missing check scripts
 # Hard-stop watchdog at 5h30 (19,800s) elapsed so finalization completes before 6h.
 HARD_STOP_SEC = 19_800
 SERVE_LOG_ROOT = os.environ.get("PLE_LOG_ROOT", "/tmp/ple_logs")
@@ -655,6 +656,38 @@ async def run_python_checks(
   return report
 
 
+def _unchecked_constraints(report: dict[str, Any]) -> list[dict[str, Any]]:
+  """Hard constraints whose check script is missing, broken or inconclusive."""
+  return [
+      c
+      for c in (report.get("constraint_checks") or [])
+      if c.get("status") == "UNCHECKED"
+  ]
+
+
+def _check_script_request(todo: list[dict[str, Any]], checks_dir: str) -> str:
+  """Builds the message asking the worker to write only the missing checks."""
+  lines = [
+      f"- {c.get('id')}: {str(c.get('actual') or c.get('detail') or 'no result')[:200]}"
+      for c in todo
+  ]
+  return (
+      "These hard constraints have no working check script yet:\n"
+      + "\n".join(lines)
+      + f"\n\nNow write or fix ONLY the check scripts, at {checks_dir}/<safe_id>.py"
+      " (<safe_id> replaces characters outside [A-Za-z0-9_-] with _). Each script"
+      " must recompute the value from the deliverable file(s) itself, compare it"
+      " with the limit and its unit, and print one JSON line:"
+      ' {"id": "...", "status": "PASS"|"FAIL"|"UNCHECKED", "expected": "...",'
+      ' "actual": "...", "unit": "...", "file": "...", "detail": "..."}.'
+      " Run each script once and fix any error. Do NOT edit, move or delete any"
+      " deliverable file: the harness puts the deliverables back afterwards."
+      " If a constraint cannot be computed from the files, print status"
+      " UNCHECKED and say why in detail. Reply with one line listing the"
+      " scripts you wrote."
+  )
+
+
 def _report_rank(report: dict[str, Any]) -> tuple[int, int, int, int]:
   """Lower tuple is better: fewer FAILs, then fewer UNCHECKEDs, then more PASSes."""
   summary = report.get("summary") or {}
@@ -1060,6 +1093,43 @@ async def solve(session):
     snap = await snapshot_best(session, req_path, agent_dir, best_dir, "save")
     has_snapshot = True
     log_decision("python_checks_initial", {"summary": report.get("summary"), "snapshot": snap})
+
+    cs_rounds = 0
+    while (
+        cs_rounds < MAX_CHECK_SCRIPT_ROUNDS
+        and has_snapshot
+        and _unchecked_constraints(report)
+        and time_for(until(CHECK_SHARE / 2))
+    ):
+      cs_rounds += 1
+      todo = _unchecked_constraints(report)
+      work.append(
+          {"role": "user", "content": _check_script_request(todo, checks_dir)}
+      )
+      await agent(
+          session,
+          work,
+          mcp_reg.tools if mcp_reg else TOOLS,
+          until(CHECK_SHARE / 2),
+          usage_totals=usage_totals,
+          hard_stop_at=hard_stop_at,
+          mcp_reg=mcp_reg,
+      )
+      # Only check scripts may change here: put the saved deliverables back.
+      await snapshot_best(session, req_path, agent_dir, best_dir, "restore")
+      report = await run_python_checks(
+          session, req_path, agent_dir, checks_dir, report_path, log_dir, check_state
+      )
+      best_report = report
+      best_rank = _report_rank(report)
+      still = _unchecked_constraints(report)
+      log_decision(f"check_scripts_{cs_rounds}", {
+          "unchecked_before": [str(c.get("id")) for c in todo],
+          "unchecked_after": [str(c.get("id")) for c in still],
+          "summary": report.get("summary"),
+      })
+      if len(still) >= len(todo):
+        break
 
     repairs_used = 0
     while (
