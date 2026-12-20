@@ -841,6 +841,12 @@ def harden_report(
   return report
 
 
+def _verdict_is_pass(verdict: str) -> bool:
+  """True if the reviewer's first line is just PASS, e.g. '## PASS' + prose."""
+  first = next((ln for ln in (verdict or "").splitlines() if ln.strip()), "")
+  return first.strip("*_#. \r\n\t").upper() in ("", "PASS")
+
+
 FINAL_SUMMARY_PROMPT = (
     "Write the final delivery message for the client now. Plain text, no tool"
     " calls, no questions. State: (1) each deliverable with its exact path and"
@@ -850,6 +856,8 @@ FINAL_SUMMARY_PROMPT = (
     " list. The files on disk may be a previously saved version if your last"
     " changes made the automated checks worse, so claim nothing about the files"
     " beyond what you saw in this conversation and the check status below."
+    " Use the words verified or validated only for what a passing automated"
+    " check covers; for everything else write not checked."
 )
 
 
@@ -868,6 +876,13 @@ async def write_final_summary(
       f"Automated check status: {counts.get('pass', 0)} pass,"
       f" {counts.get('fail', 0)} fail, {counts.get('unchecked', 0)} unchecked."
   )
+  unchecked = [
+      str(c.get("id"))
+      for c in (report.get("constraint_checks") or [])
+      if c.get("status") == "UNCHECKED"
+  ]
+  if unchecked:
+    state += " Constraints with no working check: " + ", ".join(unchecked) + "."
   if counts.get("fail", 0):
     state += "\n" + _format_failures(report)
   work.append({"role": "user", "content": f"{FINAL_SUMMARY_PROMPT}\n\n{state}"})
@@ -1107,7 +1122,7 @@ async def solve(session):
           hard_stop_at=hard_stop_at,
       )
       await session.log(f"verifier: {verdict[:1000]}")
-      if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
+      if _verdict_is_pass(verdict) or not time_for(
           WRAP_UP_SEC
       ):
         log_decision("verifier", {"verdict": "PASS"})

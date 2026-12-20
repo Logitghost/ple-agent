@@ -58,3 +58,24 @@ def test_no_conversation_means_no_call(monkeypatch):
 
   monkeypatch.setattr(serve, "agent", fake_agent)
   assert _run(serve.write_final_summary(None, [], REPORT, "old", {}, None)) == "old"
+
+
+def test_unchecked_constraints_are_listed(monkeypatch):
+  seen = {}
+
+  async def fake_agent(session, messages, tools, until, **kw):
+    seen["last"] = messages[-1]["content"]
+    return "ok"
+
+  monkeypatch.setattr(serve, "agent", fake_agent)
+  report = {
+      "summary": {"pass": 4, "fail": 0, "unchecked": 2},
+      "constraint_checks": [
+          {"id": "HC-1", "status": "UNCHECKED"},
+          {"id": "HC-2", "status": "PASS"},
+          {"id": "HC-3", "status": "UNCHECKED"},
+      ],
+  }
+  _run(serve.write_final_summary(None, [{"role": "user", "content": "x"}], report, "old", {}, None))
+  assert "HC-1, HC-3" in seen["last"]
+  assert "write not checked" in seen["last"]
