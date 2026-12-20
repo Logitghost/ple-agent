@@ -43,6 +43,14 @@ import serve
 import taskbridge
 
 
+async def _no_process_guard(*_args, **_kwargs):
+  """Fake sessions run commands on this machine, so never touch real processes."""
+
+
+serve.mark_process_baseline = _no_process_guard
+serve.cleanup_background_processes = _no_process_guard
+
+
 class FakeUsage:
   def __init__(self, inp=100, out=50, cached=10):
     self.prompt_tokens = inp
@@ -367,8 +375,19 @@ class DraftsAndChecksTests(unittest.TestCase):
     with open(check_py, "w", encoding="utf-8") as f:
       f.write(checks.build_check_script(req_path, workdir, checks_dir, report_path))
 
-    # 1. Without openpyxl in container -> must be UNCHECKED, never crash
-    subprocess.run([sys.executable, check_py], check=True, capture_output=True)
+    # 1. Without openpyxl in container -> must be UNCHECKED, never crash.
+    # A stub module that fails to import simulates the missing library even
+    # when openpyxl is installed on this machine.
+    missing_dir = posixpath.join(self.tmp.replace("\\", "/"), "missing_pkg")
+    os.makedirs(missing_dir, exist_ok=True)
+    with open(posixpath.join(missing_dir, "openpyxl.py"), "w", encoding="utf-8") as f:
+      f.write("raise ImportError('simulated missing openpyxl')\n")
+    subprocess.run(
+        [sys.executable, check_py],
+        check=True,
+        capture_output=True,
+        env={**os.environ, "PYTHONPATH": missing_dir},
+    )
     with open(report_path, "r", encoding="utf-8") as f:
       rep_missing = json.load(f)
     self.assertEqual(rep_missing["summary"]["fail"], 0)
@@ -603,6 +622,47 @@ class ServeSolveIntegrationTests(unittest.TestCase):
         self.assertEqual(json.load(f)["load_kN"], 15)
       fix_stages = [d["stage"] for d in decisions if d["stage"].startswith("verifier_fix_")]
       self.assertEqual(len(fix_stages), 3)
+    finally:
+      shutil.rmtree(tmp, ignore_errors=True)
+
+  def test_empty_plan_is_asked_for_once_more(self):
+    if shutil.which("bash") is None:
+      self.skipTest("bash required for LocalFakeSession")
+    tmp = tempfile.mkdtemp(prefix="ple_emptyplan_")
+    try:
+      workdir = posixpath.join(tmp.replace("\\", "/"), "work")
+      os.makedirs(workdir, exist_ok=True)
+      sid = f"ut_ep_{os.getpid()}"
+      agent_dir = f"/tmp/.ple_agent/{sid}"
+      seen = []
+      replies = iter([
+          FakeReply("\n"),  # planner: empty answer (3 nudges follow)
+          FakeReply("\n"),
+          FakeReply("\n"),
+          FakeReply("\n"),
+          FakeReply("Plan: write /out/a.txt with the result and check it."),
+          FakeReply("garbage 1"),
+          FakeReply("still not json"),
+          FakeReply("Worker summary."),
+          FakeReply("PASS"),
+      ])
+
+      async def fake_create(**kwargs):
+        seen.append(kwargs.get("tools"))
+        return next(replies)
+
+      orig_create = serve.client.chat.completions.create
+      serve.client.chat.completions.create = fake_create
+      try:
+        sess = LocalFakeSession(workdir, "Simple task", sid=sid)
+        asyncio.run(serve.solve(sess))
+      finally:
+        serve.client.chat.completions.create = orig_create
+        shutil.rmtree(agent_dir, ignore_errors=True)
+        shutil.rmtree(f"{serve.SERVE_LOG_ROOT}/{sid}", ignore_errors=True)
+
+      self.assertTrue(any("asking once for the plan" in l for l in sess.logs))
+      self.assertIsNone(seen[4])  # the retry call offers no tools
     finally:
       shutil.rmtree(tmp, ignore_errors=True)
 

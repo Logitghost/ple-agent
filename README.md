@@ -1,49 +1,41 @@
-# plan-verify: planner, worker, and verifier on Claude Opus 5.5
+# ple-agent
 
-Builds on [`minimal`](../minimal/) by running the same agent loop across three
-distinct roles (planner, worker, and verifier) in separate conversations using
-`google-cloud/claude-opus-5-5`. Run `diff -u ../minimal/serve.py serve.py` to
-see the exact changes from `minimal`.
+Entry for the Physical-Engineering's Last Exam (PLE) harness competition.
+It extends the official `plan-verify` sample. `taskbridge.py` is unchanged.
 
-## How it works
+## What it does
 
-`agent()` wraps `minimal`'s tool-calling loop (including backoff retries and
-context-overflow trimming) as a reusable function that takes a message history,
-a tool list, and a step deadline. `solve()` calls it across three stages:
+1. **Planner** (read-only tools) inspects the project files and writes a plan.
+2. **Extractor** turns task and plan into `requirements.json` (deliverable
+   paths, hard constraints with original units kept, unknowns).
+3. **Early drafts**: valid placeholder files at each deliverable path, so a
+   crash still leaves something gradable. Placeholders are flagged if left.
+4. **Worker** does the task, and writes one check script per hard constraint.
+5. **Python checks**: deliverables exist, open, no spreadsheet errors, and the
+   worker's check scripts run. A constraint that was checked before and is
+   UNCHECKED now (script deleted or broken) counts as FAIL.
+6. **Repair loop and verifier**: up to 3 shared repair rounds, a fresh-context
+   verifier, and a `best_so_far` snapshot restored if a fix makes things worse.
+7. **Safety**: 5h30 hard stop, crash-safe wrapper, and cleanup that only kills
+   processes started during the run (never the task's own services).
+8. **MCP**: task MCP servers are available to the worker, directly or through
+   `mcp_find` / `mcp_call` when there are many tools.
 
-1. The planner (`bash`, `read_file`) explores the project files and writes a
-   structured plan covering each required deliverable, its path and format, the
-   engineering method, and how to verify the result.
-2. The worker (`bash`, `read_file`, `write_file`) takes the task instruction and the planner's plan, produces the deliverables, and writes the summary used as `final_message`.
-3. The verifier (`bash`, `read_file`) starts a fresh conversation containing
-   only the task instruction, the plan, and the worker's summary (without the
-   worker's intermediate reasoning). It inspects the generated deliverables and
-   replies either `PASS` or a numbered list of issues. Any issues are fed back
-   into the worker's conversation for a fix round (up to two verify-and-fix
-   rounds total).
+## Not implemented yet
 
-### Time budget allocation
+Streaming model calls, an `edit_file` tool, proactive context compaction, an
+improve-for-cost stage, discipline-specific solvers, and dev-set results.
 
-| Step | Wraps up when |
+## Config files
+
+| File | Use |
 |---|---|
-| Planner | 10% of total task time is used (`PLAN_SHARE`) |
-| Worker | 25% of total task time remains (`CHECK_SHARE`) |
-| Verifier | 12.5% of total task time remains |
-| Fix round | 4 minutes remain (`WRAP_UP_SEC`) |
+| `submission.local-nemotron.yaml` | local development (OpenRouter, Nemotron) |
+| `submission.google-cloud.yaml` | the real submission model |
+| `submission.yaml` | whichever is active; switch with `./switch.sh local\|final\|check` |
 
-A verification or fix step only starts if at least 2 minutes remain before its
-wrap-up deadline (`MIN_STEP_SEC`); otherwise it is skipped so the harness
-doesn't start a toolless turn. Each step's final wrap-up call gets up to 4
-minutes (`WRAP_UP_SEC`). Like `minimal`, this starter does not call task MCP
-servers, so `kit check` prints a warning at the `mcp` stage.
+Only `google-cloud/<id>` models are accepted by the competition.
 
-| File | Purpose |
-|---|---|
-| `serve.py` | Multi-role loop, time budgeting, and role prompts |
-| `taskbridge.py` | Serve protocol implementation (shared across Python samples) |
-| `requirements.txt` | Pinned `openai` and `websockets` dependencies |
-| `submission.yaml` | Model declaration, build command, and server startup command |
+## Tests
 
-## Customizing
-
-You can switch `model_api` in `submission.yaml` to any model in [`docs/models.md`](../../docs/models.md). The code reads `OPENAI_BASE_URL`, `OPENAI_API_KEY`, `MODEL_NAME`, and `MAX_OUTPUT_TOKENS` (default `32000`, configurable under `env:`). Role prompts (`PLANNER`, `WORKER`, `VERIFIER`) and time-share constants live at the top of `serve.py`.
+`python -m pytest tests --ignore=tests/test_mcp_live.py`

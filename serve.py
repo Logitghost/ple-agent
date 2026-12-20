@@ -89,6 +89,8 @@ CHECK_SHARE = 0.25
 # a check or a fix round starts only with this long to work before its own
 # wrap-up
 MIN_STEP_SEC = 120
+# A planner answer shorter than this counts as empty and is asked for again.
+MIN_PLAN_CHARS = 20
 # Shared repair budget across Python check repairs and verifier fix rounds.
 MAX_REPAIR_ROUNDS = 3
 # Hard-stop watchdog at 5h30 (19,800s) elapsed so finalization completes before 6h.
@@ -438,6 +440,9 @@ async def agent(
     }
     if EFFORT:
       kwargs["reasoning_effort"] = EFFORT
+    if os.environ.get("DISABLE_THINKING"):
+      # Nemotron on NVIDIA's API: chat template switch, local testing only.
+      kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
     if tools:
       kwargs["tools"] = tools
       kwargs["tool_choice"] = "none" if wrap_up else "auto"
@@ -478,13 +483,22 @@ async def agent(
     # sent back as returned: Gemini refuses a tool call without its thought
     # signature
     turn = message.model_dump(exclude_none=True)
+    if not (message.content or "").strip() and not message.tool_calls:
+      await session.log(
+          f"empty model reply (finish_reason={reply.choices[0].finish_reason},"
+          f" fields={sorted(turn)})"
+      )
     if wrap_up or not message.tool_calls:
       turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
-      if message.content:
+      if (message.content or "").strip():
         # a fix round, or the request to go on after a cut-off reply, continues
         # from this answer
         messages.append(turn)
-      if wrap_up or (message.content and not cut) or nudges == MAX_NUDGES:
+      if (
+          wrap_up
+          or ((message.content or "").strip() and not cut)
+          or nudges == MAX_NUDGES
+      ):
         return text
       nudges, head = nudges + 1, text
       messages.append({
@@ -605,6 +619,7 @@ async def run_python_checks(
     checks_dir: str,
     report_path: str,
     log_dir: str,
+    prev_status: dict[str, str] | None = None,
 ) -> dict[str, Any]:
   """Runs deterministic deliverable, spreadsheet, and constraint checks."""
   script_path = f"{agent_dir}/run_checks.py"
@@ -633,6 +648,8 @@ async def run_python_checks(
             "detail": (exec_res.get("output") or "")[:500],
         }],
     }
+  if prev_status is not None:
+    report = harden_report(report, prev_status)
   _write_serve_log(log_dir, "checks_report.json", report)
   await session.log(f"python checks: {json.dumps(report.get('summary'))}")
   return report
@@ -676,15 +693,144 @@ def _format_failures(report: dict[str, Any]) -> str:
   return "\n".join(lines) or "(no failure details)"
 
 
-async def cleanup_background_processes(session) -> None:
-  """Best-effort cleanup of detached background processes in the task container."""
+# Runs inside the task container. `baseline` records the PIDs that already
+# belong to our user; `cleanup` terminates only PIDs that appeared since then
+# (never ourselves, our ancestors, or anything that was already running, such
+# as the task's own exec or MCP services).
+PROCESS_GUARD_SCRIPT = r'''
+import json, os, signal, sys, time
+
+mode, base_path = sys.argv[1], sys.argv[2]
+uid = os.getuid()
+
+
+def user_pids():
+  out = set()
   try:
-    await session.exec(
-        "pkill -TERM -u $(id -u) -f 'python|node|sleep|bash' 2>/dev/null || true",
-        timeout_sec=10,
+    names = os.listdir("/proc")
+  except OSError:
+    return out
+  for name in names:
+    if not name.isdigit():
+      continue
+    try:
+      with open(f"/proc/{name}/status") as f:
+        for line in f:
+          if line.startswith("Uid:"):
+            if int(line.split()[1]) == uid:
+              out.add(int(name))
+            break
+    except (OSError, ValueError):
+      pass
+  return out
+
+
+def parent(pid):
+  try:
+    with open(f"/proc/{pid}/stat") as f:
+      return int(f.read().rsplit(")", 1)[1].split()[1])
+  except (OSError, ValueError, IndexError):
+    return 0
+
+
+if mode == "baseline":
+  os.makedirs(os.path.dirname(base_path), exist_ok=True)
+  pids = sorted(user_pids())
+  with open(base_path, "w") as f:
+    json.dump(pids, f)
+  print(json.dumps({"baseline": len(pids)}))
+  sys.exit(0)
+
+try:
+  with open(base_path) as f:
+    base = set(json.load(f))
+except (OSError, ValueError):
+  print(json.dumps({"killed": 0, "note": "no baseline; nothing killed"}))
+  sys.exit(0)
+
+protect, p = set(), os.getpid()
+while p > 1 and p not in protect:
+  protect.add(p)
+  p = parent(p)
+targets = sorted(user_pids() - base - protect)
+killed = len(targets)
+for sig in (signal.SIGTERM, signal.SIGKILL):
+  for pid in targets:
+    try:
+      os.kill(pid, sig)
+    except OSError:
+      pass
+  if sig == signal.SIGTERM:
+    time.sleep(1)
+print(json.dumps({"killed": killed}))
+'''
+
+
+async def _process_guard(session, agent_dir: str, mode: str) -> dict[str, Any]:
+  """Runs the process-guard script in the task container (best effort)."""
+  try:
+    script = f"{agent_dir}/process_guard.py"
+    await session.write_file(script, PROCESS_GUARD_SCRIPT)
+    res = await session.exec(
+        f"python3 {script} {mode} {agent_dir}/pids_before.json", timeout_sec=30
     )
-  except Exception:
+    return json.loads((res.get("output") or "{}").strip().splitlines()[-1])
+  except Exception as exc:  # cleanup must never crash the run
+    await session.log(f"process guard ({mode}) skipped: {exc}"[:300])
+    return {}
+
+
+async def mark_process_baseline(session, agent_dir: str) -> None:
+  """Records which processes exist before the agent starts anything."""
+  await _process_guard(session, agent_dir, "baseline")
+
+
+async def cleanup_background_processes(session, agent_dir: str) -> None:
+  """Terminates only processes started since `mark_process_baseline`."""
+  res = await _process_guard(session, agent_dir, "cleanup")
+  try:
+    await session.log(f"process cleanup: {json.dumps(res)}")
+  except Exception:  # the connection may already be closed
     pass
+
+
+def harden_report(
+    report: dict[str, Any], prev_status: dict[str, str]
+) -> dict[str, Any]:
+  """Stops a constraint from improving by losing its check script.
+
+  A constraint that was PASS or FAIL in an earlier run and is UNCHECKED now
+  (script deleted, broken or timed out) counts as FAIL. `prev_status` is
+  updated in place with the latest PASS or FAIL per constraint id.
+  """
+  changed = False
+  for c in report.get("constraint_checks") or []:
+    cid = str(c.get("id"))
+    prev = prev_status.get(cid)
+    if c.get("status") == "UNCHECKED" and prev in ("PASS", "FAIL"):
+      c["status"] = "FAIL"
+      c["detail"] = (
+          f"was {prev} in an earlier run but is UNCHECKED now"
+          f" ({c.get('actual') or 'no result'}); counted as FAIL. "
+          + str(c.get("detail") or "")
+      ).strip()
+      changed = True
+    if c.get("status") in ("PASS", "FAIL"):
+      prev_status[cid] = c["status"]
+  if changed:
+    items = (
+        (report.get("structural_checks") or [])
+        + (report.get("spreadsheet_checks") or [])
+        + (report.get("constraint_checks") or [])
+    )
+    report["summary"] = {
+        "pass": sum(1 for x in items if x.get("status") == "PASS"),
+        "fail": sum(1 for x in items if x.get("status") == "FAIL"),
+        "unchecked": sum(1 for x in items if x.get("status") == "UNCHECKED"),
+        "total": len(items),
+    }
+    report["failures"] = [x for x in items if x.get("status") == "FAIL"]
+  return report
 
 
 async def solve(session):
@@ -718,6 +864,7 @@ async def solve(session):
   best_rank: tuple[int, int, int] | None = None
   has_req = False
   has_snapshot = False
+  check_state: dict[str, str] = {}
 
   def log_decision(stage: str, detail: Any) -> None:
     decisions.append({
@@ -749,15 +896,43 @@ async def solve(session):
     return left is None or left - wrap_up >= MIN_STEP_SEC
 
   try:
+    await mark_process_baseline(session, agent_dir)
     task = session.instruction
+    plan_msgs = conversation(PLANNER, session, task)
     plan = await agent(
         session,
-        conversation(PLANNER, session, task),
+        plan_msgs,
         READ_ONLY,
         until(1 - PLAN_SHARE),
         usage_totals=usage_totals,
         hard_stop_at=hard_stop_at,
     )
+    if len(plan.strip()) < MIN_PLAN_CHARS:
+      await session.log(
+          f"planner wrote {len(plan.strip())} chars; asking once for the plan"
+      )
+      plan_msgs.append({
+          "role": "user",
+          "content": (
+              "You have not written the plan yet. Reply now with the full"
+              " written plan as plain text: each deliverable with its exact"
+              " path and format, what it must contain, the data and method to"
+              " use, and how to check it. Do not call any tool."
+          ),
+      })
+      plan = await agent(
+          session,
+          plan_msgs,
+          None,
+          until(CHECK_SHARE),
+          usage_totals=usage_totals,
+          hard_stop_at=hard_stop_at,
+      )
+    if len(plan.strip()) < MIN_PLAN_CHARS:
+      plan = (
+          "(The planner produced no written plan. Inspect the files in the"
+          " working directory yourself and plan as you go.)"
+      )
     await session.log(f"plan: {plan[:1000]}")
     log_decision("planner", {"plan_chars": len(plan)})
 
@@ -809,7 +984,7 @@ async def solve(session):
       log_decision("watchdog_skip_worker", {"elapsed_sec": round(elapsed(), 2)})
 
     report = await run_python_checks(
-        session, req_path, agent_dir, checks_dir, report_path, log_dir
+        session, req_path, agent_dir, checks_dir, report_path, log_dir, check_state
     )
     best_rank = _report_rank(report)
     best_report = report
@@ -848,7 +1023,7 @@ async def solve(session):
           or summary
       )
       report = await run_python_checks(
-          session, req_path, agent_dir, checks_dir, report_path, log_dir
+          session, req_path, agent_dir, checks_dir, report_path, log_dir, check_state
       )
       rank = _report_rank(report)
       if rank < best_rank:
@@ -875,6 +1050,7 @@ async def solve(session):
           READ_ONLY,
           until(CHECK_SHARE / 2),
           usage_totals=usage_totals,
+          hard_stop_at=hard_stop_at,
       )
       await session.log(f"verifier: {verdict[:1000]}")
       if verdict.strip("*_. \r\n\t").upper() in ("", "PASS") or not time_for(
@@ -917,7 +1093,7 @@ async def solve(session):
           or summary
       )
       report = await run_python_checks(
-          session, req_path, agent_dir, checks_dir, report_path, log_dir
+          session, req_path, agent_dir, checks_dir, report_path, log_dir, check_state
       )
       rank = _report_rank(report)
       if rank < best_rank:
@@ -938,9 +1114,14 @@ async def solve(session):
     elif has_req:
       await create_early_drafts(session, req_path, agent_dir)
     if not summary and not session.final_message:
-      summary = f"Task stopped early due to {type(exc).__name__}: {exc}"
+      cause = (
+          " (the model endpoint was unreachable or rate-limited)"
+          if isinstance(exc, openai.APIError)
+          else ""
+      )
+      summary = f"Task stopped early due to {type(exc).__name__}{cause}: {exc}"
   finally:
-    await cleanup_background_processes(session)
+    await cleanup_background_processes(session, agent_dir)
 
   final = summary or session.final_message
   placeholder_fails = [
