@@ -162,8 +162,9 @@ VERIFIER = """You check an engineer's work on a task in a Linux container. You g
 requirements.json, checks_report.json, and the engineer's summary. Open every deliverable with your tools (bash \
 starts in {workdir}) and check it against the task and requirements.json: the exact path, format, every required \
 part, and key numbers recomputed with Python code from the source files (do not trust the summary). Verify any \
-UNCHECKED items in checks_report.json. Do not create or change any deliverable file. If everything holds, reply with \
-the single word PASS and nothing else. Otherwise reply with a numbered list of specific gaps to fix."""
+UNCHECKED items in checks_report.json. Do not create or change any deliverable file. A check that passes only because nothing was built (an empty \
+model, zero items to measure, a loop over nothing) is not a pass: list it as a gap, and list a stub or placeholder \
+deliverable as a gap. If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of specific gaps to fix."""
 
 
 def tool(name, description, **params):
