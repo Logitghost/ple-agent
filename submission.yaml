@@ -1,16 +1,8 @@
-# LOCAL DEVELOPMENT ONLY. Not valid for the competition: only google-cloud/<id>
-# models are accepted. Use `./switch.sh final` before generating final
-# artifacts or submitting.
-#
-# Model: Nemotron 3 Ultra through OpenRouter. The key goes in local.env as
-# MODEL_API_KEY (see local.env.example), never in this file.
-
 name: plan-verify
-model_api: openai-compatible/nvidia/nemotron-3.5-lightning-30b-a3b
-model_base_url: https://integrate.api.nvidia.com/v1
+model_api: gemini/gemini-3.8-flash
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  MAX_OUTPUT_TOKENS: "16384"
+  REASONING_EFFORT: "medium"

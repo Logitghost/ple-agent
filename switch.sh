@@ -6,9 +6,10 @@ set -euo pipefail
 cd "$(dirname "$0")"
 case "${1:-}" in
   local) cp submission.local-nemotron.yaml submission.yaml ;;
+  gemini) cp submission.local-gemini.yaml submission.yaml ;;
   final) cp submission.google-cloud.yaml submission.yaml ;;
   check) ;;
-  *) echo "usage: $0 local|final|check" >&2; exit 2 ;;
+  *) echo "usage: $0 local|gemini|final|check" >&2; exit 2 ;;
 esac
 echo "submission.yaml: $(grep '^model_api:' submission.yaml)"
 if grep -q '^model_api: google-cloud/' submission.yaml; then
