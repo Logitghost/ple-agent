@@ -71,6 +71,13 @@ CONTEXT_FULL = re.compile(
     re.I,
 )
 CUT_KEEP = 1000  # characters a tool result keeps once the context is full
+# Proactive compaction: when the history passes COMPACT_AT_CHARS, old tool
+# results are cut until it is under COMPACT_TO_CHARS. Cutting in batches (not
+# every turn) keeps the prompt prefix stable, so prompt caching still works.
+COMPACT_AT_CHARS = int(os.environ.get("COMPACT_AT_CHARS", "240000"))
+COMPACT_TO_CHARS = int(os.environ.get("COMPACT_TO_CHARS", "120000"))
+KEEP_RECENT = 8  # newest messages are never touched
+CUT_MARK = "\n[... cut to save context; run the tool again if needed]"
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
 MAX_NUDGES = 3
@@ -344,6 +351,57 @@ async def recover(session, messages, exc, waits, until):
   return True
 
 
+def _history_chars(messages) -> int:
+  """Rough size of the conversation: text, tool results and call arguments."""
+  total = 0
+  for m in messages:
+    content = m.get("content")
+    if isinstance(content, str):
+      total += len(content)
+    elif isinstance(content, list):
+      total += sum(len(p.get("text", "")) for p in content if isinstance(p, dict))
+    for call in m.get("tool_calls") or []:
+      total += len((call.get("function") or {}).get("arguments") or "")
+  return total
+
+
+def compact_history(messages, at=None, to=None, keep_recent=None):
+  """Cuts old tool results once the conversation is too long.
+
+  Does nothing below `at` characters. Above it, cuts the oldest tool results
+  (first the long ones to `CUT_KEEP` characters, then any over 300 to 300) until
+  the size is under `to`. The system prompt, the task prompt and the newest
+  `keep_recent` messages are never touched, and message order and tool-call ids
+  stay as they were, so the conversation remains valid for the API.
+
+  Returns:
+    A tuple (results cut, size before, size after) in characters.
+  """
+  at = COMPACT_AT_CHARS if at is None else at
+  to = COMPACT_TO_CHARS if to is None else to
+  keep_recent = KEEP_RECENT if keep_recent is None else keep_recent
+  before = size = _history_chars(messages)
+  if before <= at:
+    return 0, before, before
+  end = max(2, len(messages) - keep_recent)
+  cut = 0
+  for limit, keep in ((2 * CUT_KEEP, CUT_KEEP), (300, 300)):
+    for n in range(2, end):
+      m = messages[n]
+      c = m.get("content")
+      if m.get("role") != "tool" or not isinstance(c, str) or len(c) <= limit:
+        continue
+      if c.endswith(CUT_MARK) and len(c) <= keep + len(CUT_MARK):
+        continue
+      new = c[:keep] + CUT_MARK
+      m["content"] = new
+      size -= len(c) - len(new)
+      cut += 1
+      if size <= to:
+        return cut, before, size
+  return cut, before, size
+
+
 async def shorten(session, messages):
   """Truncates the older half of long tool results to `CUT_KEEP` characters.
 
@@ -434,6 +492,12 @@ async def agent(
       timeout = min(WRAP_UP_SEC, left)
     else:
       timeout = left - until
+    cut_n, size_before, size_after = compact_history(messages)
+    if cut_n:
+      await session.log(
+          f"context compacted: {cut_n} old tool results,"
+          f" {size_before} -> {size_after} chars"
+      )
     kwargs: dict[str, Any] = {
         "model": MODEL,
         "messages": marked(messages),
