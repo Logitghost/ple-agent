@@ -475,123 +475,6 @@ def conversation(system, session, prompt, **fmt_kwargs):
   ]
 
 
-_CALL_FIELDS = {"index", "id", "type", "function"}
-_FUNCTION_FIELDS = {"name", "arguments"}
-_DELTA_FIELDS = {
-    "role",
-    "content",
-    "tool_calls",
-    "function_call",
-    "refusal",
-    "audio",
-    "annotations",
-    "reasoning_content",
-    "reasoning",
-}
-
-
-class StreamCutError(openai.APIError):
-  """Raised when an SSE stream ends without a finish_reason."""
-
-  def __init__(self, message: str = "stream ended without finish_reason"):
-    super().__init__(message, request=None, body=None)
-
-
-def _extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
-  """Extracts non-null provider-specific extra fields from a streamed delta."""
-  fields = getattr(part, "model_extra", None) or {}
-  return {k: v for k, v in fields.items() if k not in known and v is not None}
-
-
-def _merge_extra(old: Any, new: Any) -> Any:
-  """Merges streamed extra field deltas into `old`."""
-  if isinstance(old, dict) and isinstance(new, dict):
-    return {**old, **{k: _merge_extra(old.get(k), v) for k, v in new.items()}}
-  if isinstance(old, list) and isinstance(new, list):
-    return old + new
-  return new
-
-
-async def _collect_stream(stream: Any) -> tuple[dict[str, Any], str | None, Any]:
-  """Consumes a streaming chat completion and returns `(turn, finish_reason, usage)`."""
-  text = ""
-  reasoning = ""
-  extra: dict[str, Any] = {}
-  calls: dict[int, dict[str, Any]] = {}
-  by_id: dict[str, int] = {}
-  finish_reason: str | None = None
-  usage: Any = None
-
-  async for chunk in stream:
-    if getattr(chunk, "usage", None) is not None:
-      usage = chunk.usage
-    choices = getattr(chunk, "choices", None) or []
-    if not choices:
-      continue
-    choice = choices[0]
-    if getattr(choice, "finish_reason", None):
-      finish_reason = choice.finish_reason
-    delta = getattr(choice, "delta", None)
-    if delta is None:
-      continue
-    text += getattr(delta, "content", None) or ""
-    reasoning += (
-        getattr(delta, "reasoning_content", None)
-        or getattr(delta, "reasoning", None)
-        or ""
-    )
-    extra = _merge_extra(extra, _extra_fields(delta, _DELTA_FIELDS))
-    for part in getattr(delta, "tool_calls", None) or []:
-      idx = getattr(part, "index", None)
-      cid = getattr(part, "id", None) or ""
-      if idx is None:
-        idx = by_id.get(cid, len(calls))
-      if idx not in calls:
-        calls[idx] = {
-            "id": "",
-            "name": "",
-            "arguments": "",
-            "extra": {},
-            "function_extra": {},
-        }
-      if cid:
-        by_id[cid] = idx
-      c = calls[idx]
-      c["id"] = c["id"] or cid
-      fn = getattr(part, "function", None)
-      if fn is not None:
-        c["name"] = c["name"] or (getattr(fn, "name", None) or "")
-        c["arguments"] += getattr(fn, "arguments", None) or ""
-        c["function_extra"] = _merge_extra(
-            c["function_extra"], _extra_fields(fn, _FUNCTION_FIELDS)
-        )
-      c["extra"] = _merge_extra(c["extra"], _extra_fields(part, _CALL_FIELDS))
-
-  if finish_reason is None:
-    raise StreamCutError()
-
-  turn: dict[str, Any] = {**extra, "role": "assistant"}
-  if text:
-    turn["content"] = text
-  if reasoning:
-    turn["reasoning_content"] = reasoning
-  if calls:
-    turn["tool_calls"] = [
-        {
-            **c["extra"],
-            "id": c["id"] or f"call_{i}",
-            "type": "function",
-            "function": {
-                **c["function_extra"],
-                "name": c["name"],
-                "arguments": c["arguments"],
-            },
-        }
-        for i, c in sorted(calls.items())
-    ]
-  return turn, finish_reason, usage
-
-
 async def agent(
     session,
     messages,
@@ -640,8 +523,6 @@ async def agent(
         "model": MODEL,
         "messages": marked(messages),
         "max_completion_tokens": MAX_OUTPUT_TOKENS,
-        "stream": True,
-        "stream_options": {"include_usage": True},
     }
     if EFFORT:
       kwargs["reasoning_effort"] = EFFORT
@@ -652,20 +533,10 @@ async def agent(
       kwargs["tools"] = tools
       kwargs["tool_choice"] = "none" if wrap_up else "auto"
     try:
-      raw_reply = await asyncio.wait_for(
+      reply = await asyncio.wait_for(
           client.chat.completions.create(**kwargs),
           timeout,
       )
-      if hasattr(raw_reply, "__aiter__"):
-        turn, finish_reason, reply_usage = await asyncio.wait_for(
-            _collect_stream(raw_reply),
-            timeout,
-        )
-      else:
-        reply_usage = raw_reply.usage
-        msg = raw_reply.choices[0].message
-        finish_reason = raw_reply.choices[0].finish_reason
-        turn = msg.model_dump(exclude_none=True)
     except asyncio.TimeoutError:
       if wrap_up:
         return head
@@ -675,37 +546,45 @@ async def agent(
         continue
       raise
     waits = iter(RETRY_WAITS)
-    if reply_usage:
-      details = getattr(reply_usage, "prompt_tokens_details", None)
+    if reply.usage:
+      details = getattr(reply.usage, "prompt_tokens_details", None)
       cached = getattr(details, "cached_tokens", 0) or 0
       if usage_totals is not None:
-        usage_totals["input"] += reply_usage.prompt_tokens or 0
-        usage_totals["output"] += reply_usage.completion_tokens or 0
+        usage_totals["input"] += reply.usage.prompt_tokens or 0
+        usage_totals["output"] += reply.usage.completion_tokens or 0
         usage_totals["cache"] += cached
       await session.usage(
           MODEL,
-          reply_usage.prompt_tokens,
-          reply_usage.completion_tokens,
+          reply.usage.prompt_tokens,
+          reply.usage.completion_tokens,
           cached,
       )
-    msg_content = turn.get("content") or ""
-    msg_tool_calls = turn.get("tool_calls") or []
-    cut = finish_reason == "length"
-    text = head + msg_content
+    message, cut = (
+        reply.choices[0].message,
+        reply.choices[0].finish_reason == "length",
+    )
+    text = head + (message.content or "")
     if final and text:
       session.final_message = text
-    if not msg_content.strip() and not msg_tool_calls:
+    # sent back as returned: Gemini refuses a tool call without its thought
+    # signature
+    turn = message.model_dump(exclude_none=True)
+    if not (message.content or "").strip() and not message.tool_calls:
       await session.log(
-          f"empty model reply (finish_reason={finish_reason},"
+          f"empty model reply (finish_reason={reply.choices[0].finish_reason},"
           f" fields={sorted(turn)})"
       )
-    if wrap_up or not msg_tool_calls:
+    if wrap_up or not message.tool_calls:
       turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
-      if msg_content.strip():
+      if (message.content or "").strip():
         # a fix round, or the request to go on after a cut-off reply, continues
         # from this answer
         messages.append(turn)
-      if wrap_up or (msg_content.strip() and not cut) or nudges == MAX_NUDGES:
+      if (
+          wrap_up
+          or ((message.content or "").strip() and not cut)
+          or nudges == MAX_NUDGES
+      ):
         return text
       nudges, head = nudges + 1, text
       messages.append({
@@ -719,7 +598,7 @@ async def agent(
       continue
     nudges, head = 0, ""
     messages.append(turn)
-    for call in msg_tool_calls:
+    for call in turn["tool_calls"]:
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
