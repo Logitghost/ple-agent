@@ -258,6 +258,23 @@ def marked(messages):
   return out
 
 
+def _mcp_hint(output: str, mcp_names) -> str:
+  """Tells the model that a 'command not found' word is really a task tool."""
+  names = set()
+  for word in dict.fromkeys(re.findall(r"([^\s:]+): command not found", output or "")):
+    w = word.lower()
+    for full in mcp_names:
+      server, _, tool = full.lower().partition("__")
+      if w in (full.lower(), tool, server):
+        names.add(full)
+  if not names:
+    return ""
+  return (
+      "\n[hint: that is a task tool, not a shell command. Call it as a"
+      " function tool, not through bash: " + ", ".join(sorted(names)) + "]"
+  )
+
+
 async def run_tool(session, fn, mcp_reg=None, mcp_log_path=None):
   """Executes a single tool call in the task container and returns its output.
 
@@ -299,7 +316,10 @@ async def run_tool(session, fn, mcp_reg=None, mcp_log_path=None):
         return clipped
     if name == "bash":
       result = await session.exec(args["command"])
-      return clip(f"exit code {result['exit_code']}\n{result['output']}")
+      text = f"exit code {result['exit_code']}\n{result['output']}"
+      if result["exit_code"] == 127 and mcp_reg is not None:
+        text += _mcp_hint(result["output"], list(mcp_reg.mcp))
+      return clip(text)
     if name == "read_file":
       return clip(
           (await session.read_file(args["path"])).decode("utf-8", "replace")
@@ -1126,8 +1146,14 @@ async def solve(session):
       mcp_reg = mcp_tools.MCPRegistry(session, TOOLS)
       mcp_suffix = await mcp_reg.connect()
       req_json = json.dumps(req, indent=2)
+      mcp_note = (
+          "\n\nNote: the task's own tools are function calls you make directly,"
+          " never shell commands, even if the plan says to run a command."
+          if mcp_suffix
+          else ""
+      )
       worker_prompt = (
-          f"{task}{mcp_suffix}\n\n## Plan\n{plan}\n\n## Requirements Register"
+          f"{task}{mcp_suffix}\n\n## Plan\n{plan}{mcp_note}\n\n## Requirements Register"
           f" (requirements.json)\n```json\n{req_json}\n```"
       )
       work = conversation(WORKER, session, worker_prompt, checks_dir=checks_dir)
