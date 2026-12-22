@@ -1,11 +1,11 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-20T17:27:44Z",
+  "created": "2026-12-21T14:17:25Z",
   "harness": {
     "name": "plan-verify",
     "model_api": "openai-compatible/nvidia/nemotron-3.5-lightning-30b-a3b",
-    "tree": "bcfd4e0b95bcba6fc51aaff1cea9cb7946bc11fcb922341e9a5f30bbdce35c44",
+    "tree": "fcfb90d35f4fee4aeefd0efa1b7be13314bcadb4f1160f3fe5d300a58f0a4df1",
     "files": {
       ".gitattributes": "100644 6313b56c57848efce05faa7aa7e901ccfc2886ea",
       ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
@@ -15,40 +15,44 @@
       "mcp_tools.py": "100644 29ed02edb580f4c790b88cdf78c8ac61a2bc8622",
       "requirements.py": "100644 9962bd86ee428d04920089557f95058774707793",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
-      "serve.py": "100644 3a3fa275445fa0b8db26e4712954a984646bc0a4",
+      "serve.py": "100644 43f6d7b88d8a05708cbda2b1f10c9d78064a0cca",
       "submission.gemini.yaml": "100644 8702292bbd12f67e9938ed1b3b9ab39590327714",
       "submission.google-cloud.yaml": "100644 37d6276ddbf31dc52a9a959f91f161f7d9ab5296",
-      "submission.local-nemotron.yaml": "100644 16977101178630b4109570b027868ab013687d8a",
+      "submission.local-gemini.yaml": "100644 ca06d68429ba508702de55cb72b19dc4dc6b4926",
+      "submission.local-nemotron.yaml": "100644 c0f42602096584cf09093ad400178e67cb872a94",
       "submission.local-ollama.yaml": "100644 c2bdb0d90c62245447a3687257c6d88471cabf57",
-      "submission.yaml": "100644 16977101178630b4109570b027868ab013687d8a",
-      "switch.sh": "100644 bd221e20afab6e12705c496ad2b2f40134e277ae",
+      "submission.yaml": "100644 c0f42602096584cf09093ad400178e67cb872a94",
+      "switch.sh": "100644 7a256d0a8ebeb2a958507af864a68683df6f65c8",
       "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40",
       "tests/test_check_script_integration.py": "100644 8950db9fb5d29a865a663c843eb839675a12bd48",
       "tests/test_check_script_stage.py": "100644 ae836db6a91840cfe81806376db996c42edcbe5c",
+      "tests/test_compaction.py": "100644 0677c7b9e6d1b52afe9b15bd80c0ac7413ad5295",
       "tests/test_final_summary.py": "100644 fcbc4f241c61e671dcf1b96bc1ef76df630407cf",
       "tests/test_m2_m3.py": "100644 6122a5e797e1bc262ac1691df3cc38e07165dca5",
       "tests/test_m4a.py": "100644 e25e1275ff3acfc007b2c18e7f3635e9663537a6",
       "tests/test_mcp.py": "100644 98b48e38b27f2233507890d5786112c79362b9e7",
+      "tests/test_mcp_hint.py": "100644 2219b616f0a566b3acc93307a7ae8411ca65be52",
       "tests/test_mcp_live.py": "100644 e18d547c8c57b91a5e164676ff8bac5cf96fdb99",
       "tests/test_process_guard_and_hardening.py": "100644 14743736f268eefc8d8c54d8d876168df8d9e0a5",
       "tests/test_rank_placeholder.py": "100644 b8824ad99adc5bab74d234d63b826b005bf7397c",
-      "tests/test_verdict_pass.py": "100644 12e85e880d8bf872435d8dd613f983c5aee4509c"
+      "tests/test_verdict_pass.py": "100644 12e85e880d8bf872435d8dd613f983c5aee4509c",
+      "tests/test_verifier_prompt.py": "100644 5993c36015b270113cd322cd013e07a67151bea5"
     },
-    "commit": "01c99a836a76fdea52639b8293fb20395a3eddaa",
+    "commit": "9cec3c47a2a69531639e14c8aa8b62d0701acf0e",
     "dirty": false
   },
   "tasks": {
     "data-hall-mep-routing": {
-      "run": "plan-verify-20261220-164738",
-      "trial": "data-hall-mep-routing__WqWxN2y",
+      "run": "plan-verify-20261221-111633",
+      "trial": "data-hall-mep-routing__aJXCJkz",
       "ended": "ok",
       "reward": 0.0,
-      "tree": "bcfd4e0b95bcba6fc51aaff1cea9cb7946bc11fcb922341e9a5f30bbdce35c44",
+      "tree": "fcfb90d35f4fee4aeefd0efa1b7be13314bcadb4f1160f3fe5d300a58f0a4df1",
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
-        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "877bf4bed9ce63ab275905301c1144b2e5f5c3a0"
+        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "5c494830dafb5cd7f667ccb3e0fab1cb8a6a8adc"
       },
-      "final_message": "0b2773b79b8c7d7bf14196934c0e5898bafc3b80",
+      "final_message": "1b81382a2cb5ef68c9a68e0e5816d3564a3d82ce",
       "deleted": [],
       "skipped": []
     }

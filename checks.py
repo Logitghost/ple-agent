@@ -296,6 +296,55 @@ REPORT_PATH = {report_path!r}
 DRAFT_MARKER_BYTES = {DRAFT_MARKER.encode("ascii")!r}
 
 EXCEL_ERRORS = ("#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
+IFC_VALIDATE_TIMEOUT = 90
+# Runs in its own process so a huge model cannot stall the whole check run.
+IFC_VALIDATE_CODE = """
+import json, re, sys
+import ifcopenshell.validate as v
+lg = v.json_logger()
+v.validate(sys.argv[1], lg, express_rules=True)
+groups = dict()
+order = []
+total = 0
+for s in lg.statements:
+  if str(s.get("level", "error")).lower() not in ("error", "critical"):
+    continue
+  total += 1
+  m = re.search("=(Ifc[A-Za-z0-9]+)[(]", str(s.get("instance", "")))
+  key = "%s %s.%s" % (s.get("type", "?"), m.group(1) if m else "?", s.get("attribute", "?"))
+  if key not in groups:
+    text = " ".join(str(s.get("message", "")).split())
+    groups[key] = [0, re.sub("#[0-9]+", "#", text)[:200]]
+    order.append(key)
+  groups[key][0] += 1
+print(json.dumps([total, [[k, groups[k][0], groups[k][1]] for k in order[:8]]]))
+"""
+
+
+def validate_ifc(path: str, bucket: list) -> None:
+  name = posixpath.basename(path)
+  cid = f"schema:{{name}}"
+  expected = "no schema/EXPRESS violations"
+  try:
+    proc = subprocess.run(
+        [sys.executable, "-c", IFC_VALIDATE_CODE, path],
+        capture_output=True,
+        text=True,
+        timeout=IFC_VALIDATE_TIMEOUT,
+    )
+  except subprocess.TimeoutExpired:
+    add_item(bucket, cid, "UNCHECKED", path, expected, f"validation timed out ({{IFC_VALIDATE_TIMEOUT}} s)")
+    return
+  try:
+    total, groups = json.loads((proc.stdout or "").strip().splitlines()[-1])
+  except (ValueError, IndexError, TypeError):
+    add_item(bucket, cid, "UNCHECKED", path, expected, "validator unavailable", (proc.stderr or "")[-200:])
+    return
+  if total == 0:
+    add_item(bucket, cid, "PASS", path, expected, "0 violations")
+    return
+  detail = "; ".join(f"{{k}} x{{n}}: {{ex}}" for k, n, ex in groups)
+  add_item(bucket, cid, "FAIL", path, expected, f"{{total}} violation(s)", detail[:1800])
 
 
 def safe_id(cid: str) -> str:
@@ -476,6 +525,8 @@ def check_library_open(path: str, ext: str, struct_bucket: list, xlsx_bucket: li
       add_item(struct_bucket, cid, "PASS", path, "valid IFC", f"schema={{model.schema}}")
     except Exception as exc:
       add_item(struct_bucket, cid, "FAIL", path, "valid IFC", f"error: {{exc}}")
+      return
+    validate_ifc(path, struct_bucket)
     return
 
   if ext == "json":
