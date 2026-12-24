@@ -1,17 +1,17 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-21T14:17:25Z",
+  "created": "2026-12-22T13:02:23Z",
   "harness": {
     "name": "plan-verify",
     "model_api": "openai-compatible/nvidia/nemotron-3.5-lightning-30b-a3b",
-    "tree": "fcfb90d35f4fee4aeefd0efa1b7be13314bcadb4f1160f3fe5d300a58f0a4df1",
+    "tree": "402c2cc463ed403b2e63d609f1f0872b08881a69d1f520269d2d7b70ef863681",
     "files": {
       ".gitattributes": "100644 6313b56c57848efce05faa7aa7e901ccfc2886ea",
       ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
       "PLAN.md": "100644 60727981956fe62373b05cbd8e9cd380efe01798",
       "README.md": "100644 f5d2f95ca7b6b7b4809608109257379e1c158d2b",
-      "checks.py": "100644 9250c367f39e08b6c5f173467c48624bb524ba52",
+      "checks.py": "100644 f160d477f61ea5ead7c83514e486dc93a7e71fef",
       "mcp_tools.py": "100644 29ed02edb580f4c790b88cdf78c8ac61a2bc8622",
       "requirements.py": "100644 9962bd86ee428d04920089557f95058774707793",
       "requirements.txt": "100644 13ba6dbe5a230d71da63dd42ee49e86f580056dc",
@@ -28,6 +28,7 @@
       "tests/test_check_script_stage.py": "100644 ae836db6a91840cfe81806376db996c42edcbe5c",
       "tests/test_compaction.py": "100644 0677c7b9e6d1b52afe9b15bd80c0ac7413ad5295",
       "tests/test_final_summary.py": "100644 fcbc4f241c61e671dcf1b96bc1ef76df630407cf",
+      "tests/test_ifc_validation.py": "100644 056c9d9232f6afcf1cbde9df8e996f0710127b5a",
       "tests/test_m2_m3.py": "100644 6122a5e797e1bc262ac1691df3cc38e07165dca5",
       "tests/test_m4a.py": "100644 e25e1275ff3acfc007b2c18e7f3635e9663537a6",
       "tests/test_mcp.py": "100644 98b48e38b27f2233507890d5786112c79362b9e7",
@@ -38,21 +39,21 @@
       "tests/test_verdict_pass.py": "100644 12e85e880d8bf872435d8dd613f983c5aee4509c",
       "tests/test_verifier_prompt.py": "100644 5993c36015b270113cd322cd013e07a67151bea5"
     },
-    "commit": "9cec3c47a2a69531639e14c8aa8b62d0701acf0e",
+    "commit": "f61c9838fc73ed42d257de91e408ecd479995026",
     "dirty": false
   },
   "tasks": {
     "data-hall-mep-routing": {
-      "run": "plan-verify-20261221-111633",
-      "trial": "data-hall-mep-routing__aJXCJkz",
+      "run": "plan-verify-20261222-114744",
+      "trial": "data-hall-mep-routing__fG6hcc5",
       "ended": "ok",
       "reward": 0.0,
-      "tree": "fcfb90d35f4fee4aeefd0efa1b7be13314bcadb4f1160f3fe5d300a58f0a4df1",
+      "tree": "402c2cc463ed403b2e63d609f1f0872b08881a69d1f520269d2d7b70ef863681",
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
-        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "5c494830dafb5cd7f667ccb3e0fab1cb8a6a8adc"
+        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "7893bfdc827cd346058bf134f459c79b033f5b78"
       },
-      "final_message": "1b81382a2cb5ef68c9a68e0e5816d3564a3d82ce",
+      "final_message": "b5182731047cf7b6cc54082dfa4af2879ff8618b",
       "deleted": [],
       "skipped": []
     }

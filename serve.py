@@ -155,6 +155,7 @@ the actual value from the deliverable file(s) itself (never hardcode answers), c
 and print one JSON line to stdout: \
 {{"id": "<id>", "status": "PASS"|"FAIL"|"UNCHECKED", "expected": "...", "actual": "...", "unit": "...", "file": "...", "detail": "..."}}. \
 If a required Python library is missing, catch ImportError and output status "UNCHECKED".
+For model or drawing deliverables (BIM/IFC, CAD, GIS and similar), every element needs real content, not just an entry: a 3D element needs a placement and a valid body shape, and each system or category the task names must be present and complete as the task describes. Reopen the output with the format's own library, run that library's validator when one exists, and report per category: element count, how many have valid geometry, and anything the task requires but is missing. A check script that finds nothing to measure must report FAIL or UNCHECKED, never PASS.
 Open every deliverable again to check it. When done, reply without calling a tool: a short summary of each \
 deliverable, where it is, key results, and assumptions."""
 
@@ -714,7 +715,7 @@ async def run_python_checks(
       checks.build_check_script(req_path, session.workdir, checks_dir, report_path),
   )
   await session.exec(f"mkdir -p {checks_dir}", timeout_sec=30)
-  exec_res = await session.exec(f"python3 {script_path}", timeout_sec=180)
+  exec_res = await session.exec(f"python3 {script_path}", timeout_sec=300)
   try:
     raw = await session.read_file(report_path)
     report = json.loads(raw.decode("utf-8", "replace"))

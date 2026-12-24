@@ -297,6 +297,26 @@ DRAFT_MARKER_BYTES = {DRAFT_MARKER.encode("ascii")!r}
 
 EXCEL_ERRORS = ("#REF!", "#VALUE!", "#DIV/0!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
 IFC_VALIDATE_TIMEOUT = 90
+IFC_GEOMETRY_TIMEOUT = 60
+IFC_GEOMETRY_CODE = """
+import json, sys
+import ifcopenshell, ifcopenshell.geom
+model = ifcopenshell.open(sys.argv[1])
+settings = ifcopenshell.geom.settings()
+total = 0
+bad = dict()
+for e in model.by_type("IfcElement"):
+  if e.is_a("IfcFeatureElement") or e.is_a("IfcElementAssembly"):
+    continue
+  total += 1
+  try:
+    if not e.Representation:
+      raise ValueError("no representation")
+    ifcopenshell.geom.create_shape(settings, e)
+  except Exception:
+    bad[e.is_a()] = bad.get(e.is_a(), 0) + 1
+print(json.dumps([total, bad, len(model.by_type("IfcProduct"))]))
+"""
 # Runs in its own process so a huge model cannot stall the whole check run.
 IFC_VALIDATE_CODE = """
 import json, re, sys
@@ -319,6 +339,39 @@ for s in lg.statements:
   groups[key][0] += 1
 print(json.dumps([total, [[k, groups[k][0], groups[k][1]] for k in order[:8]]]))
 """
+
+
+def check_ifc_geometry(path: str, bucket: list) -> None:
+  name = posixpath.basename(path)
+  cid = f"geometry:{{name}}"
+  expected = "every physical element has a valid 3D shape"
+  try:
+    proc = subprocess.run(
+        [sys.executable, "-c", IFC_GEOMETRY_CODE, path],
+        capture_output=True,
+        text=True,
+        timeout=IFC_GEOMETRY_TIMEOUT,
+    )
+  except subprocess.TimeoutExpired:
+    add_item(bucket, cid, "UNCHECKED", path, expected, f"geometry check timed out ({{IFC_GEOMETRY_TIMEOUT}} s)")
+    return
+  try:
+    total, bad, products = json.loads((proc.stdout or "").strip().splitlines()[-1])
+  except (ValueError, IndexError, TypeError):
+    add_item(bucket, cid, "UNCHECKED", path, expected, "geometry library unavailable", (proc.stderr or "")[-200:])
+    return
+  if total == 0:
+    if products == 0:
+      add_item(bucket, cid, "FAIL", path, expected, "the model has no elements", "The file holds no products: the deliverable was never built.")
+    else:
+      add_item(bucket, cid, "UNCHECKED", path, expected, "no physical elements to check")
+    return
+  missing = sum(bad.values())
+  if missing:
+    detail = ", ".join(f"{{k}} x{{n}}" for k, n in sorted(bad.items()))
+    add_item(bucket, cid, "FAIL", path, expected, f"{{missing}} of {{total}} elements have no valid 3D shape", detail[:600])
+  else:
+    add_item(bucket, cid, "PASS", path, expected, f"{{total}} elements, all with geometry")
 
 
 def validate_ifc(path: str, bucket: list) -> None:
@@ -527,6 +580,7 @@ def check_library_open(path: str, ext: str, struct_bucket: list, xlsx_bucket: li
       add_item(struct_bucket, cid, "FAIL", path, "valid IFC", f"error: {{exc}}")
       return
     validate_ifc(path, struct_bucket)
+    check_ifc_geometry(path, struct_bucket)
     return
 
   if ext == "json":
