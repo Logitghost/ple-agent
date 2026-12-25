@@ -117,7 +117,9 @@ access. Inspect the task's files with your tools (bash starts in {workdir}), but
 For very large files, inspect structure or read in chunks instead of loading whole files. If a referenced file is \
 missing, note it and continue with what exists. Flag any unit differences, ambiguous/contradictory constraints, or \
 multi-discipline shared values (dimensions, datum, coordinate frame). Then reply with the plan: each deliverable \
-with its exact path, spelling, case, and format, what it must contain, the data and method to use, and how to check it."""
+with its exact path, spelling, case, and format, what it must contain, the data and method to use, and how to check it. \
+The task may come with its own tools (for example MCP servers) that you cannot see or call. Never report them as \
+unavailable or as a blocker: plan to use any tool the task names, exactly as the task describes."""
 
 EXTRACTOR = """Extract a strict JSON requirements register from the engineering task and plan. Output ONLY valid JSON \
 (no markdown prose) with this schema:
@@ -1160,7 +1162,8 @@ async def solve(session):
       req_json = json.dumps(req, indent=2)
       mcp_note = (
           "\n\nNote: the task's own tools are function calls you make directly,"
-          " never shell commands, even if the plan says to run a command."
+          " never shell commands, even if the plan says to run a command. If the plan says"
+          " a task tool is unavailable, trust your own tool list: the plan was written without those tools."
           if mcp_suffix
           else ""
       )
