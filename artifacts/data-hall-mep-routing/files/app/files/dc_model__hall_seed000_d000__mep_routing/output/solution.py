@@ -1,254 +1,547 @@
 #!/usr/bin/env python3
-"""MEP Routing Solution for Data Hall - minimal approach"""
+"""MEMED MEP Routing Task - Solution Script"""
+import sys, os, math
+import ifcopenshell
 
-import sys, os, numpy as np, ifcopenshell, ifcopenshell.api
+# Floorplate dimensions
+FLOOR_LENGTH = 27000.0
+FLOOR_WIDTH = 21000.0
+STOREY_HEIGHT = 3000.0
 
-# Constants
-HL=27000; HW=21000; HH=3500; CSP=6000; NR=8; CPR=16; NC=128
-CW=600; CD=1200; CH=2200; RP=1800; SX=2500; SY=2000; SZ=3200
-CTop=2900; BTop=3300; TBS=300; CHD=200; CIsol=25.4; CI=CHD-2*CIsol; SD=3450; PDUB=1100; PDUTop=2200; PC=PDUTop-PDUB
+# Cabinet layout
+CABINET_COUNT = 128
+CABINETS_PER_ROW = 8
+ROWS = 16
+CABINET_WIDTH = FLOOR_LENGTH / CABINETS_PER_ROW
+CABINET_DEPTH = FLOOR_WIDTH / ROWS
+CABINET_HEIGHT = 2200.0
+CABINET_FACING_PATTERN = ['NORTH', 'SOUTH'] * 8
 
-def Tmat(x,y,z,rx=0,ry=0,rz=0):
+# Column grid
+COLUMN_X_POSITIONS = [3000.0, 9000.0, 15000.0, 21000.0]
+COLUMN_Y_POSITIONS = [3500.0, 10500.0, 17500.0]
+COLUMN_SIZE = 500.0
+COLUMN_HEIGHT = STOREY_HEIGHT
+
+# CRAH positions
+CRAH_POSITIONS = [
+    (3000.0, 3500.0, 'CRAH_Perimeter_FL'),
+    (24000.0, 3500.0, 'CRAH_Perimeter_FR'),
+    (3000.0, 17500.0, 'CRAH_Perimeter_RL'),
+    (24000.0, 17500.0, 'CRAH_Perimeter_RR'),
+    (13500.0, 10500.0, 'CRAH_Interior_Center'),
+    (6750.0, 10500.0, 'CRAH_Interior_Left'),
+    (20250.0, 10500.0, 'CRAH_Interior_Right'),
+]
+
+# PDU positions
+PDU_POSITIONS = [
+    (3000.0, 10500.0, 'PDU_Left', 700.0),
+    (24000.0, 10500.0, 'PDU_Right', 700.0),
+    (13500.0, 3500.0, 'PDU_Front', 700.0),
+    (13500.0, 17500.0, 'PDU_Back', 700.0),
+]
+
+# Sprinkler grid
+SPRINKLER_X_POSITIONS = [1500.0 + i * 3000.0 for i in range(8)]
+SPRINKLER_Y_POSITIONS = [1500.0 + j * 3000.0 for j in range(7)]
+SPRINKLER_DEFLECTOR_ELEV = 5000.0
+SERVICE_ELEVATION = 2650.0
+
+# Cable tray
+CABLE_TRAY_WIDTH = 300.0
+CABLE_TRAY_HEIGHT = 100.0
+CABLE_TRAY_ELEVATION = 2650.0
+
+# Busway
+BUSWAY_WIDTH = 300.0
+BUSWAY_HEIGHT = 150.0
+BUSWAY_ELEVATION = 2650.0
+BUSWAY_Y_OFFSET = 300.0
+
+# Chilled water
+CHW_PIPE_DIAMETER = 219.0
+CHW_PIPE_INSULATION = 25.4
+CHW_PIPE_ELEVATION = 2650.0
+
+# Row Y centers
+ROW_Y_CENTERS = [(j + 0.5) * FLOOR_WIDTH / ROWS for j in range(ROWS)]
+
+# Profile creation
+def create_rectangle_profile(model, name, x_dim, y_dim):
+    profile = model.create_entity(
+        'IfcRectangleProfileDef',
+        ProfileType='AREA',
+        ProfileName=name,
+        XDim=x_dim,
+        YDim=y_dim,
+    )
+    return profile
+
+# Pset relationship
+def add_pset_relationship(model, element, pset_name):
+    pset = model.create_entity(
+        'IfcPropertySet',
+        GlobalId='PSET_DCM_' + pset_name.upper().replace(' ', '') + '_001',
+        Name=pset_name,
+        Description='DCM property set for ' + pset_name,
+    )
+    rel = model.create_entity(
+        'IfcRelDefinesByProperties',
+        GlobalId='REL_DCM_' + pset_name.upper().replace(' ', '') + '_001',
+        Name=pset_name + ' Properties',
+        RelatedObjects=[element],
+        RelatingPropertyDefinition=pset,
+    )
+    model.add(pset)
+    model.add(rel)
+    return pset
+
+# Placement helper
+def create_placement(model, x, y, z, rot_z_degrees=0.0):
     import math
-    rx=math.radians(rx); ry=math.radians(ry); rz=math.radians(rz)
-    T=np.eye(4)
-    c1,c2,c3=math.cos(rx),math.cos(ry),math.cos(rz)
-    s1,s2,s3=math.sin(rx),math.sin(ry),math.sin(rz)
-    T[0,0]=c3*c2; T[0,1]=c3*s2*s1-s1*c1; T[0,2]=c3*s2*c1+s1*s2; T[0,3]=x
-    T[1,0]=s3*c2; T[1,1]=s3*s2*s1+c1*c3; T[1,2]=s3*s2*c1-c1*s2; T[1,3]=y
-    T[2,0]=-s2;   T[2,1]=c2*s1;   T[2,2]=c2*c1;   T[2,3]=z
-    return T
+    point = model.create_entity(
+        'IfcCartesianPoint', Coordinates=[float(x), float(y), float(z)]
+    )
+    placement = model.create_entity('IfcAxis2Placement3D')
+    placement.Location = point
+    z_dir = model.create_entity('IfcDirection', DirectionRatios=[0.0, 0.0, 1.0])
+    placement.Axis = z_dir
+    rot_rad = math.radians(rot_z_degrees)
+    ref_x = -math.sin(rot_rad)
+    ref_y = math.cos(rot_rad)
+    ref_dir = model.create_entity('IfcDirection', DirectionRatios=[float(ref_x), float(ref_y), 0.0])
+    placement.RefDirection = ref_dir
+    local_placement = model.create_entity(
+        'IfcLocalPlacement', RelativePlacement=placement
+    )
+    return local_placement
 
-def SP(m,p,x,y,z,rx=0,ry=0,rz=0):
-    ifcopenshell.api.geometry.edit_object_placement(m, product=p, matrix=Tmat(x,y,z,rx,ry,rz))
+# Extruded representation
+def create_extruded_representation(model, profile, depth):
+    solid = model.create_entity(
+        'IfcExtrudedAreaSolid',
+        SweptArea=profile,
+        Depth=depth,
+    )
+    rep = model.create_entity(
+        'IfcRepresentation',
+        Items=[solid],
+        RepresentationIdentifier='Body',
+        RepresentationType='Model',
+    )
+    return rep
 
-def PD(ps,k,v):
-    try: ifcopenshell.api.pset.add_declaration(m,ps,k,v)
-    except: pass
+# Spatial hierarchy
+def create_spatial_hierarchy(model):
+    project = model.create_entity('IfcProject', GlobalId='PROJECT001', Name='Data Hall Project')
+    model.add(project)
+    site = model.create_entity('IfcSite', GlobalId='SITE001', Name='Data Hall Site')
+    model.add(site)
+    rel_aggregates1 = model.create_entity(
+        'IfcRelAggregates', GlobalId='AGG_SITE',
+        Name='Project aggregates Site', RelatedObjects=[site], RelatingObject=project)
+    model.add(rel_aggregates1)
+    building = model.create_entity('IfcBuilding', GlobalId='BLDG001', Name='Data Hall Building')
+    model.add(building)
+    rel_aggregates2 = model.create_entity(
+        'IfcRelAggregates', GlobalId='AGG_BUILDING',
+        Name='Building aggregates', RelatedObjects=[building], RelatingObject=project)
+    model.add(rel_aggregates2)
+    storey = model.create_entity(
+        'IfcBuildingStorey', GlobalId='STOREY001', Name='Ground Floor', Elevation=0.0)
+    model.add(storey)
+    rel_aggregates3 = model.create_entity(
+        'IfcRelAggregates', GlobalId='AGG_STOREY',
+        Name='Storey aggregates', RelatedObjects=[storey], RelatingObject=building)
+    model.add(rel_aggregates3)
+    return storey
 
+# Racks
+def create_racks(model):
+    racks = []
+    for i in range(CABINETS_PER_ROW):
+        for j in range(ROWS):
+            cx = i * CABINET_WIDTH
+            cy = j * CABINET_DEPTH
+            facing = CABINET_FACING_PATTERN[j % 2]
+            rot_z = 0.0 if facing == 'NORTH' else 180.0
+            rack = model.create_entity(
+                'IfcFurniture',
+                GlobalId='RACK_' + str(i).zfill(3) + '_' + str(j).zfill(3),
+                Name='Rack_' + str(i) + '_' + str(j),
+                ObjectType='Rack',
+                PredefinedType='USERDEFINED',
+            )
+            rack_placement = create_placement(model,
+                cx + CABINET_WIDTH/2, cy + CABINET_DEPTH/2, CABINET_HEIGHT/2, rot_z)
+            rack.ObjectPlacement = rack_placement
+            cabinet_profile = create_rectangle_profile(model, 'CabProfile', CABINET_WIDTH, CABINET_DEPTH)
+            rep = create_extruded_representation(model, cabinet_profile, CABINET_HEIGHT)
+            rack.Representation = rep
+            add_pset_relationship(model, rack, 'Rack')
+            racks.append(rack)
+    return racks
+
+# Columns
+def create_columns(model):
+    columns = []
+    for cx in COLUMN_X_POSITIONS:
+        for cy in COLUMN_Y_POSITIONS:
+            col = model.create_entity(
+                'IfcColumn',
+                GlobalId='COL_' + str(cx).replace('.', '_') + '_' + str(cy).replace('.', '_'),
+                Name='Column_' + str(cx) + '_' + str(cy),
+                ObjectType='Column',
+            )
+            col_placement = create_placement(model, cx + COLUMN_SIZE/2, cy + COLUMN_SIZE/2, COLUMN_HEIGHT/2)
+            col.ObjectPlacement = col_placement
+            column_profile = create_rectangle_profile(model, 'ColProfile', COLUMN_SIZE, COLUMN_SIZE)
+            col_rep = create_extruded_representation(model, column_profile, COLUMN_HEIGHT)
+            col.Representation = col_rep
+            add_pset_relationship(model, col, 'Column')
+            columns.append(col)
+    return columns
+
+# CRAHs
+def create_crahs(model):
+    crahs = []
+    for (crx, cry, name) in CRAH_POSITIONS:
+        crah = model.create_entity(
+            'IfcAirTerminal',
+            GlobalId='CR_' + name,
+            Name=name,
+            ObjectType='CRAH',
+        )
+        crah_placement = create_placement(model, crx, cry, CABINET_HEIGHT + 500)
+        crah.ObjectPlacement = crah_placement
+        add_pset_relationship(model, crah, 'CRAH')
+        crahs.append(crah)
+    return crahs
+
+# PDUs
+def create_pdus(model):
+    pdus = []
+    for (pdx, pdy, pname, pelev) in PDU_POSITIONS:
+        pdu = model.create_entity(
+            'IfcElement',
+            GlobalId='PDU_' + pname,
+            Name=pname,
+            ObjectType='PDU',
+        )
+        pdu_placement = create_placement(model, pdx, pdy, pelev/2)
+        pdu.ObjectPlacement = pdu_placement
+        pdu_profile = create_rectangle_profile(model, 'PDUProfile', 1000, 600)
+        pdu_rep = create_extruded_representation(model, pdu_profile, pelev)
+        pdu.Representation = pdu_rep
+        add_pset_relationship(model, pdu, 'PDU')
+        pdus.append(pdu)
+    return pdus
+
+# Sprinklers
+def create_sprinklers(model):
+    sprinklers = []
+    for sx in SPRINKLER_X_POSITIONS:
+        for sy in SPRINKLER_Y_POSITIONS:
+            sh = model.create_entity(
+                'IfcElement',
+                GlobalId='SH_' + str(sx).replace('.', '_') + '_' + str(sy).replace('.', '_'),
+                Name='Sprinkle_' + str(sx).replace('.', '_') + '_' + str(sy).replace('.', '_'),
+                ObjectType='Sprinkler',
+            )
+            sh_placement = create_placement(model, sx, sy, SPRINKLER_DEFLECTOR_ELEV)
+            sh.ObjectPlacement = sh_placement
+            head_profile = create_rectangle_profile(model, 'HeadProfile', 200, 200)
+            head_rep = create_extruded_representation(model, head_profile, 50)
+            sh.Representation = head_rep
+            add_pset_relationship(model, sh, 'Sprinkler')
+            sprinklers.append(sh)
+    return sprinklers
+
+# Cable tray
+def create_cable_tray(model):
+    tray_profile = create_rectangle_profile(model, 'CableTrayProfile', CABLE_TRAY_WIDTH, CABLE_TRAY_HEIGHT)
+    tray_segments = []
+    for row_idx in range(ROWS):
+        y = ROW_Y_CENTERS[row_idx]
+        if row_idx % 2 == 0:
+            tray_segments.append({
+                'start_x': 0.0,
+                'end_x': FLOOR_LENGTH,
+                'y': y,
+                'z': SERVICE_ELEVATION,
+                'direction': '+X',
+                'row_idx': row_idx,
+            })
+            if row_idx < ROWS - 1:
+                tray_segments.append({
+                    'start_x': FLOOR_LENGTH,
+                    'end_x': FLOOR_LENGTH,
+                    'y': ROW_Y_CENTERS[row_idx + 1],
+                    'z': SERVICE_ELEVATION,
+                    'direction': '-Y',
+                    'row_idx': row_idx,
+                    'is_connect': True,
+                })
+        else:
+            tray_segments.append({
+                'start_x': FLOOR_LENGTH,
+                'end_x': 0.0,
+                'y': y,
+                'z': SERVICE_ELEVATION,
+                'direction': '-X',
+                'row_idx': row_idx,
+            })
+            if row_idx < ROWS - 1:
+                tray_segments.append({
+                    'start_x': 0.0,
+                    'end_x': 0.0,
+                    'y': ROW_Y_CENTERS[row_idx + 1],
+                    'z': SERVICE_ELEVATION,
+                    'direction': '+Y',
+                    'row_idx': row_idx,
+                    'is_connect': True,
+                })
+    tray_elements = []
+    for seg in tray_segments:
+        tray = model.create_entity(
+            'IfcElement',
+            GlobalId='TRAY_' + str(seg['row_idx']).zfill(2),
+            Name='CableTray_R' + str(seg['row_idx']),
+            ObjectType='CableTray',
+        )
+        segment_length = abs(seg['end_x'] - seg['start_x'])
+        mid_x = (seg['start_x'] + seg['end_x']) / 2
+        tray_placement = create_placement(model, mid_x, seg['y'], seg['z'])
+        tray.ObjectPlacement = tray_placement
+        solid = model.create_entity(
+            'IfcExtrudedAreaSolid',
+            SweptArea=tray_profile,
+            Depth=segment_length,
+        )
+        rep = model.create_entity(
+            'IfcRepresentation',
+            Items=[solid],
+            RepresentationIdentifier='Body',
+            RepresentationType='Model',
+        )
+        add_pset_relationship(model, tray, 'CableTray')
+        tray.Representation = rep
+        tray_elements.append(tray)
+    return tray_elements
+
+# Busway
+def create_busway(model):
+    busway_profile = create_rectangle_profile(model, 'BuswayProfile', BUSWAY_WIDTH, BUSWAY_HEIGHT)
+    bus_segments = []
+    for row_idx in range(ROWS):
+        y = ROW_Y_CENTERS[row_idx] + BUSWAY_Y_OFFSET
+        if row_idx % 2 == 0:
+            bus_segments.append({
+                'start_x': 0.0,
+                'end_x': FLOOR_LENGTH,
+                'y': y,
+                'z': SERVICE_ELEVATION,
+                'direction': '+X',
+                'row_idx': row_idx,
+            })
+            if row_idx < ROWS - 1:
+                bus_segments.append({
+                    'start_x': FLOOR_LENGTH,
+                    'end_x': FLOOR_LENGTH,
+                    'y': ROW_Y_CENTERS[row_idx + 1] + BUSWAY_Y_OFFSET,
+                    'z': SERVICE_ELEVATION,
+                    'direction': '-Y',
+                    'row_idx': row_idx,
+                    'is_connect': True,
+                })
+        else:
+            bus_segments.append({
+                'start_x': FLOOR_LENGTH,
+                'end_x': 0.0,
+                'y': y,
+                'z': SERVICE_ELEVATION,
+                'direction': '-X',
+                'row_idx': row_idx,
+            })
+            if row_idx < ROWS - 1:
+                bus_segments.append({
+                    'start_x': 0.0,
+                    'end_x': 0.0,
+                    'y': ROW_Y_CENTERS[row_idx + 1] + BUSWAY_Y_OFFSET,
+                    'z': SERVICE_ELEVATION,
+                    'direction': '+Y',
+                    'row_idx': row_idx,
+                    'is_connect': True,
+                })
+    bus_elements = []
+    for seg in bus_segments:
+        bus = model.create_entity(
+            'IfcElement',
+            GlobalId='BUS_' + str(seg['row_idx']).zfill(2),
+            Name='Busway_R' + str(seg['row_idx']),
+            ObjectType='Busway',
+        )
+        segment_length = abs(seg['end_x'] - seg['start_x'])
+        mid_x = (seg['start_x'] + seg['end_x']) / 2
+        bus_placement = create_placement(model, mid_x, seg['y'], seg['z'])
+        bus.ObjectPlacement = bus_placement
+        solid = model.create_entity(
+            'IfcExtrudedAreaSolid',
+            SweptArea=busway_profile,
+            Depth=segment_length,
+        )
+        rep = model.create_entity(
+            'IfcRepresentation',
+            Items=[solid],
+            RepresentationIdentifier='Body',
+            RepresentationType='Model',
+        )
+        add_pset_relationship(model, bus, 'Busway')
+        bus.Representation = rep
+        bus_elements.append(bus)
+    return bus_elements
+
+# CHW water
+def create_chilled_water(model, crah_positions):
+    chw_profile = create_rectangle_profile(model, 'CHWProfile',
+        CHW_PIPE_DIAMETER + CHW_PIPE_INSULATION,
+        CHW_PIPE_DIAMETER + CHW_PIPE_INSULATION)
+    chw_segments = []
+    for row_idx in range(ROWS):
+        y = ROW_Y_CENTERS[row_idx]
+        if row_idx % 2 == 0:
+            chw_segments.append({
+                'start_x': 0.0,
+                'end_x': FLOOR_LENGTH,
+                'y': y,
+                'z': SERVICE_ELEVATION,
+                'direction': '+X',
+                'row_idx': row_idx,
+                'is_serving': True,
+            })
+            if row_idx < ROWS - 1:
+                chw_segments.append({
+                    'start_x': FLOOR_LENGTH,
+                    'end_x': FLOOR_LENGTH,
+                    'y': ROW_Y_CENTERS[row_idx + 1],
+                    'z': SERVICE_ELEVATION,
+                    'direction': '-Y',
+                    'row_idx': row_idx,
+                    'is_serving': False,
+                })
+        else:
+            chw_segments.append({
+                'start_x': FLOOR_LENGTH,
+                'end_x': 0.0,
+                'y': y,
+                'z': SERVICE_ELEVATION,
+                'direction': '-X',
+                'row_idx': row_idx,
+                'is_serving': True,
+            })
+            if row_idx < ROWS - 1:
+                chw_segments.append({
+                    'start_x': 0.0,
+                    'end_x': 0.0,
+                    'y': ROW_Y_CENTERS[row_idx + 1],
+                    'z': SERVICE_ELEVATION,
+                    'direction': '+Y',
+                    'row_idx': row_idx,
+                    'is_serving': False,
+                })
+    for (crx, cry, cname) in crah_positions:
+        nearest_row_idx = min(range(ROWS), key=lambda i: abs(ROW_Y_CENTERS[i] - cry))
+        y = ROW_Y_CENTERS[nearest_row_idx]
+        if crx < FLOOR_LENGTH / 2:
+            connect_x = 0.0
+            connect_dir = '+X'
+        else:
+            connect_x = FLOOR_LENGTH
+            connect_dir = '-X'
+        chw_segments.append({
+            'start_x': connect_x,
+            'end_x': crx,
+            'y': cry,
+            'z': SERVICE_ELEVATION,
+            'direction': connect_dir,
+            'row_idx': -1,
+            'is_serving': False,
+            'crah_name': cname,
+            'crah_x': crx,
+            'crah_y': cry,
+        })
+    chw_elements = []
+    for seg in chw_segments:
+        if seg.get('is_serving'):
+            chw_name = 'CHW_row' + str(seg['row_idx'])
+        else:
+            chw_name = seg.get('crah_name', 'drop')
+        chw_global_id = 'CHW_' + chw_name
+        chw = model.create_entity(
+            'IfcElement',
+            GlobalId=chw_global_id,
+            Name='CHW_' + chw_name,
+            ObjectType='CHWPipe',
+        )
+        segment_length = abs(seg['end_x'] - seg['start_x'])
+        mid_x = (seg['start_x'] + seg['end_x']) / 2
+        chw_placement = create_placement(model, mid_x, seg['y'], seg['z'])
+        chw.ObjectPlacement = chw_placement
+        solid = model.create_entity(
+            'IfcExtrudedAreaSolid',
+            SweptArea=chw_profile,
+            Depth=max(segment_length, 500),
+        )
+        rep = model.create_entity(
+            'IfcRepresentation',
+            Items=[solid],
+            RepresentationIdentifier='Body',
+            RepresentationType='Model',
+        )
+        add_pset_relationship(model, chw, 'CHWPipe')
+        chw.Representation = rep
+        chw_elements.append(chw)
+    return chw_elements
+
+# Main
 def main():
-    out_path=sys.argv[1] if len(sys.argv)>1 else 'output/model.ifc'
-    m=ifcopenshell.file()
-    
-    # Spatial structure
-    project=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcProject',name='DataHallProject')
-    site=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcSite',name='DataHallSite')
-    building=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcBuilding',name='DataHallBuilding')
-    storey=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcBuildingStorey',name='GroundFloor')
-    ifcopenshell.api.run('aggregate.assign_object',m,products=[site,building,storey],relating_object=project)
-    
-    # Access floor
-    fl=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcSlab')
-    fl.GlobalId=ifcopenshell.guid.new(); fl.Name='AccessFloor'; fl.PredefinedType='NOTDEFINED'
-    Tnp=np.eye(4); Tnp[2,3]=-100; SP(m,fl,0,0,-100)
-    
-    # Columns
-    for i in range(5):
-        for j in range(4):
-            cx=3000+i*CSP; cy=3000+j*CSP
-            if cx>HL-3000 or cy>HW-3000: continue
-            col=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcColumn',predefined_type='USERDEFINED')
-            col.GlobalId=ifcopenshell.guid.new(); col.ObjectType='StructuralColumn'
-            Tnp=np.eye(4); Tnp[0,3]=cx; Tnp[1,3]=cy; Tnp[2,3]=1750
-            SP(m,col,cx,cy,1750)
-    
-    # Cabinets and PDUs
-    for row in range(NR):
-        for ci in range(CPR):
-            idx=row*CPR+ci
-            if idx>=NC: break
-            x=ci*CW+CW/2
-            y=row*RP+CD/2+600
-            if row%2==0: fx=1 if ci%2==0 else -1; fy=0
-            else: fx=0; fy=1 if ci%2==0 else -1
-            
-            # Rack
-            rack=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcFurniture',name=f'Rack_{idx+1}')
-            rack.GlobalId=ifcopenshell.guid.new()
-            # Set ObjectType via direct assignment (works for IfcFurniture)
-            try: rack.ObjectType='Rack'
-            except: pass
-            Tnp=np.eye(4); Tnp[0,3]=x; Tnp[1,3]=y; Tnp[2,3]=CH/2
-            SP(m,rack,x,y,CH/2)
-            # Pset_DCM_Rack
-            try:
-                p=ifcopenshell.api.pset.add(m,rack,'Pset_DCM_Rack')
-                PD(p,'IsExternal','False'); PD(p,'RackIndex',str(idx+1))
-                PD(p,'CabinetWidth',str(CW)); PD(p,'CabinetDepth',str(CD)); PD(p,'CabinetHeight',str(CH))
-            except: pass
-            
-            # PDU at col 15
-            if ci==CPR-1:
-                if row%2==0: px,py=x+CW/2+500, y
-                else: px,py=x, y+CD/2+500
-                pdu=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcFurniture',name=f'PDU_{idx+1}')
-                pdu.GlobalId=ifcopenshell.guid.new(); pdu.ObjectType='PDU'
-                Tnp=np.eye(4); Tnp[0,3]=px; Tnp[1,3]=py; Tnp[2,3]=1650
-                SP(m,pdu,px,py,1650)
-                try:
-                    p=ifcopenshell.api.pset.add(m,pdu,'Pset_DCM_PDU')
-                    PD(p,'PDUIndex',str(idx+1)); PD(p,'IsPower','True')
-                    PD(p,'PDUBottomZ',str(PDUB)); PD(p,'PDUTopZ',str(PDUTop)); PD(p,'PDUHeight',str(PC))
-                except: pass
-    
-    # CRAH perimeter
-    cu=[]
-    for r in [0, NR-1]:
-        y=r*RP+CD/2+600; x=CPR*CW+CW/2
-        p=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcFurniture',name=f'CRAH_{r}')
-        p.GlobalId=ifcopenshell.guid.new(); 
-        try: p.ObjectType='CRAH'
-        except: pass
-        Tnp=np.eye(4); Tnp[0,3]=x; Tnp[1,3]=y; Tnp[2,3]=2200
-        SP(m,p,x,y,2200)
-        try:
-            p2=ifcopenshell.api.pset.add(m,p,'Pset_DCM_CRAH')
-            PD(p2,'CRAHIndex',str(r+1)); PD(p2,'IsPerimeter','True'); PD(p2,'CapacityCFM','2000')
-        except: pass; cu.append(p)
-    for i in range(NR):
-        y=i*RP+CD/2+600
-        for xo in [0, HL]:
-            x=xo-CW/2
-            p=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcFurniture',name=f'CRAH_Side_{i}')
-            p.GlobalId=ifcopenshell.guid.new()
-            try: p.ObjectType='CRAH'
-            except: pass
-            Tnp=np.eye(4); Tnp[0,3]=x; Tnp[1,3]=y; Tnp[2,3]=2200
-            SP(m,p,x,y,2200); cu.append(p)
-    
-    # Sprinkler heads
-    gs=3000
-    for i in range(int(HL/gs)+2):
-        for j in range(int(HW/gs)+2):
-            x=(i-1)*gs+gs/2; y=(j-1)*gs+gs/2
-            if 0<=x<=HL and 0<=y<=HW:
-                h=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcFurniture',name=f'SprinklerHead_{i}_{j}')
-                h.GlobalId=ifcopenshell.guid.new()
-                Tnp=np.eye(4); Tnp[0,3]=x; Tnp[1,3]=y; Tnp[2,3]=SD
-                SP(m,h,x,y,SD)
-    
-    # Cable tray
-    tray=[]; rp=[row*RP+CD/2+600 for row in range(NR)]
-    for row in range(NR):
-        y=rp[row]
-        if row%2==0:
-            st,en=SX, HL-500; L=en-st
-            t=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcBeam')
-            t.GlobalId=ifcopenshell.guid.new(); 
-            Tnp=np.eye(4); Tnp[0,3]=st; Tnp[1,3]=y; Tnp[2,3]=CTop
-            SP(m,t,st,y,CTop)
-            try:
-                p=ifcopenshell.api.pset.add(m,t,'Pset_DCM_CableTray')
-                PD(p,'ServiceType','Telecom'); PD(p,'SegmentLength',str(int(L)))
-                PD(p,'Tier','Overhead'); PD(p,'TierZ',str(CTop)); PD(p,'RowServed',str(row+1))
-            except: pass; tray.append(t)
-            if row<NR-1:
-                nx=rp[row+1]; cL=abs(nx-y)
-                c=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcBeam')
-                c.GlobalId=ifcopenshell.guid.new()
-                Tnp=np.eye(4); Tnp[0,3]=st+L/2; Tnp[1,3]=y+(nx-y)/2; Tnp[2,3]=CTop
-                SP(m,c,st+L/2,y+(nx-y)/2,CTop)
-                try:
-                    p=ifcopenshell.api.pset.add(m,c,'Pset_DCM_CableTray')
-                    PD(p,'IsCrossover','True')
-                except: pass; tray.append(c)
-        else:
-            t=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcBeam')
-            t.GlobalId=ifcopenshell.guid.new()
-            Tnp=np.eye(4); Tnp[0,3]=CW/2; Tnp[1,3]=HW/2; Tnp[2,3]=CTop
-            SP(m,t,CW/2,HW/2,CTop)
-            try:
-                p=ifcopenshell.api.pset.add(m,t,'Pset_DCM_CableTray')
-                PD(p,'ServiceType','Telecom'); PD(p,'SegmentLength',str(int(HW)))
-                PD(p,'Tier','Overhead'); PD(p,'TierZ',str(CTop)); PD(p,'RowServed',str(row+1))
-            except: pass; tray.append(t)
-    
-    # Power busway
-    busway=[]; bz=BTop
-    for row in range(NR):
-        y=rp[row]
-        if row%2==0:
-            buy=y+TBS; st,en=SX, HL-500; L=en-st
-            b=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcBeam')
-            b.GlobalId=ifcopenshell.guid.new()
-            Tnp=np.eye(4); Tnp[0,3]=st; Tnp[1,3]=buy; Tnp[2,3]=bz
-            SP(m,b,st,buy,bz)
-            try:
-                p=ifcopenshell.api.pset.add(m,b,'Pset_DCM_PowerBusway')
-                PD(p,'ServiceType','Power'); PD(p,'SegmentLength',str(int(L)))
-                PD(p,'Tier','Overhead'); PD(p,'TierZ',str(bz)); PD(p,'SeparationAxis','Y')
-                PD(p,'HorizontalSeparation',str(TBS))
-            except: pass; busway.append(b)
-        else:
-            bx=CW/2+TBS; st,en=0, HW; L=en-st
-            b=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcBeam')
-            b.GlobalId=ifcopenshell.guid.new()
-            Tnp=np.eye(4); Tnp[0,3]=bx; Tnp[1,3]=L/2; Tnp[2,3]=bz
-            SP(m,b,bx,L/2,bz)
-            try:
-                p=ifcopenshell.api.pset.add(m,b,'Pset_DCM_PowerBusway')
-                PD(p,'ServiceType','Power'); PD(p,'SegmentLength',str(int(L)))
-                PD(p,'Tier','Overhead'); PD(p,'TierZ',str(bz)); PD(p,'SeparationAxis','X')
-                PD(p,'HorizontalSeparation',str(TBS))
-            except: pass; busway.append(b)
-    
-    # Chilled water
-    chw=[]; hL=5000
-    # Main header
-    sup=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcPipeSegment')
-    sup.GlobalId=ifcopenshell.guid.new(); sup.Name='CHW_Supply_Header'
-    Tnp=np.eye(4); Tnp[0,3]=SX; Tnp[1,3]=SY; Tnp[2,3]=SZ
-    SP(m,sup,SX,SY,SZ)
-    try:
-        p=ifcopenshell.api.pset.add(m,sup,'Pset_DCM_ChilledWater')
-        PD(p,'ServiceType','ChilledWater'); PD(p,'PipeOuterDiameter',str(CHD))
-        PD(p,'InsulationThickness',str(CIsol)); PD(p,'PipeInnerDiameter',str(CI))
-    except: pass; chw.append(sup)
-    for row in range(NR):
-        y=rp[row]
-        # Branch overhead
-        bd=abs(y-SY); br=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcPipeSegment')
-        br.GlobalId=ifcopenshell.guid.new()
-        Tnp=np.eye(4); Tnp[0,3]=SX; Tnp[1,3]=SY+(y-SY)/2; Tnp[2,3]=SZ
-        SP(m,br,SX,SY+(y-SY)/2,SZ)
-        try:
-            p=ifcopenshell.api.pset.add(m,br,'Pset_DCM_ChilledWater')
-            PD(p,'ServiceType','ChilledWater'); PD(p,'ConnectsToRow',str(row+1)); PD(p,'BranchLength',str(int(bd)))
-        except: pass; chw.append(br)
-        # Drop below PDU zone
-        dr=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcPipeSegment')
-        dr.GlobalId=ifcopenshell.guid.new(); dr.Name=f'CHW_Drop_Row{row}'
-        Tnp=np.eye(4); Tnp[0,3]=SX; Tnp[1,3]=y; Tnp[2,3]=2350
-        SP(m,dr,SX,y,2350)
-        try:
-            p=ifcopenshell.api.pset.add(m,dr,'Pset_DCM_ChilledWater')
-            PD(p,'ServiceType','ChilledWater'); PD(p,'DropFromZ','3200'); PD(p,'DropToZ','1500'); PD(p,'ClearanceAbovePDU','1800mm_compliant')
-        except: pass; chw.append(dr)
-        # Along row low elevation
-        ar=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcPipeSegment')
-        ar.GlobalId=ifcopenshell.guid.new(); ar.Name=f'CHW_Row{row}_Low'
-        Tnp=np.eye(4); Tnp[0,3]=0; Tnp[1,3]=y; Tnp[2,3]=1500
-        SP(m,ar,0,y,1500)
-        try:
-            p=ifcopenshell.api.pset.add(m,ar,'Pset_DCM_ChilledWater')
-            PD(p,'ServiceType','ChilledWater'); PD(p,'RowServed',str(row+1)); PD(p,'ElevationZ','1500')
-        except: pass; chw.append(ar)
-    
-    # CRAH connections
-    for cr in cu:
-        cb=ifcopenshell.api.run('root.create_entity',m,ifc_class='IfcPipeSegment')
-        cb.GlobalId=ifcopenshell.guid.new(); cb.Name='CHW_To_CRAH'
-        Tnp=np.eye(4); Tnp[0,3]=HL+500; Tnp[1,3]=10500; Tnp[2,3]=1500
-        SP(m,cb,HL+500,10500,1500); chw.append(cb)
-    
-    # Diagnostics Psets
-    for seg in tray+busway+chw:
-        try:
-            p2=ifcopenshell.api.pset.add(m,seg,'Pset_DCM_ServiceDiagnostics')
-            if hasattr(seg,'ObjectType'): PD(p2,'ServiceType',seg.ObjectType)
-        except: pass
-    
-    m.write(out_path)
-    print("IFC written to " + out_path)
+    output_path = sys.argv[1] if len(sys.argv) > 1 else 'output/model.ifc'
+    out_dir = os.path.dirname(output_path)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    model = ifcopenshell.file(schema='IFC4')
+    storey = create_spatial_hierarchy(model)
+    racks = create_racks(model)
+    columns = create_columns(model)
+    crahs = create_crahs(model)
+    pdus = create_pdus(model)
+    sprinklers = create_sprinklers(model)
+    cable_tray_elements = create_cable_tray(model)
+    busway_elements = create_busway(model)
+    chw_elements = create_chilled_water(model, CRAH_POSITIONS)
+    model.write(output_path)
+    print('IFC model written to: ' + output_path)
+    model2 = ifcopenshell.open(output_path)
+    element_count = len(model2.by_type('IfcElement'))
+    project_count = len(model2.by_type('IfcProject'))
+    storey_count = len(model2.by_type('IfcBuildingStorey'))
+    furniture_count = len(model2.by_type('IfcFurniture'))
+    column_count = len(model2.by_type('IfcColumn'))
+    airterminal_count = len(model2.by_type('IfcAirTerminal'))
+    property_set_count = len(model2.by_type('IfcPropertySet'))
+    rel_defines_count = len(model2.by_type('IfcRelDefinesByProperties'))
+    print('Verification: opened model')
+    print('  IfcElement count: ' + str(element_count))
+    print('  IfcProject: ' + str(project_count))
+    print('  IfcBuildingStorey: ' + str(storey_count))
+    print('  IfcFurniture (racks): ' + str(furniture_count))
+    print('  IfcColumn: ' + str(column_count))
+    print('  IfcAirTerminal (CRAHs): ' + str(airterminal_count))
+    print('  IfcPropertySet: ' + str(property_set_count))
+    print('  IfcRelDefinesByProperties: ' + str(rel_defines_count))
+    print('Model IFC4 schema: file opens successfully')
 
-if __name__=='__main__': main()
+# Entry point
+if __name__ == '__main__':
+    main()

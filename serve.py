@@ -739,6 +739,9 @@ async def run_python_checks(
     report = harden_report(report, prev_status)
   _write_serve_log(log_dir, "checks_report.json", report)
   await session.log(f"python checks: {json.dumps(report.get('summary'))}")
+  failure_line = _failure_log_line(report)
+  if failure_line:
+    await session.log(failure_line)
   return report
 
 
@@ -806,6 +809,13 @@ async def snapshot_best(
     return json.loads((res.get("output") or "{}").strip().splitlines()[-1])
   except (ValueError, IndexError):
     return {"mode": mode, "raw_output": res.get("output", "")[:300]}
+
+
+def _failure_log_line(report: dict[str, Any]) -> str:
+  """The failing checks as one trace entry, or "" when nothing failed."""
+  if not (report.get("failures") or []):
+    return ""
+  return "python check failures:\n" + _format_failures(report)[:1800]
 
 
 def _format_failures(report: dict[str, Any]) -> str:
