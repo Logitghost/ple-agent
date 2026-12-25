@@ -6,7 +6,7 @@
 # MODEL_API_KEY (see local.env.example), never in this file.
 
 name: plan-verify
-model_api: openai-compatible/nvidia/nemotron-3.5-lightning-30b-a3b
+model_api: openai-compatible/nvidia/nemotron-3.5-super-vl-120b-a12b
 model_base_url: https://integrate.api.nvidia.com/v1
 install: >-
   uv venv --python 3.12 /opt/harness/venv
